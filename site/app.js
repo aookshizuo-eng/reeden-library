@@ -2253,6 +2253,65 @@ async function themeModeIndex(entries, codec) {
   }
   return {byName, light, dark};
 }
+/**
+ * 统一的预览取色：直接对像素统计，不再「先求平均色、再对平均色算饱和度」。
+ * 旧做法里一半纯红 + 一半纯青平均成灰，饱和度塌成 0，主色系也判不出来，
+ * 表现就是低饱和高饱和、白黑明暗、色系全分不清。这里按用户口径：
+ *   - 色系 = 有彩像素里「哪种颜色最多」（按像素数量，不做亮度加权）；
+ *   - 饱和度 = 逐像素饱和度取平均（有彩像素为主，避免大片白底把它稀释）；
+ *   - 亮度 = 逐像素亮度平均；
+ *   - 冷暖 = 由主色系决定（红橙黄粉暖，绿青蓝蓝紫紫冷）。
+ * 入参是 canvas.getImageData().data，纯函数便于在 Node 里回归测试。
+ */
+function sampleToneFromPixels(data) {
+  try {
+    if (!data || data.length < 4) return null;
+    const familyCounts = new Map();
+    let lightSum = 0, satSum = 0, colored = 0, warmPx = 0, coolPx = 0;
+    const WARM_FAMILIES = new Set(["红色系", "橙色系", "黄色系", "粉色系"]);
+    const COOL_FAMILIES = new Set(["绿色系", "青色系", "蓝色系", "蓝紫系", "紫色系"]);
+    for (let index = 0; index < data.length; index += 4) {
+      const pr = data[index], pg = data[index + 1], pb = data[index + 2];
+      const max = Math.max(pr, pg, pb), min = Math.min(pr, pg, pb);
+      const delta = max - min;
+      const light = (0.299 * pr + 0.587 * pg + 0.114 * pb) / 255;
+      const sat = max ? delta / max : 0;
+      lightSum += light;
+      // 纯白/纯黑像素不参与色系统计：它们没有色相，却占面积大，会把主色系带偏。
+      if (sat < TONE.gray || light < .09 || light > .93) continue;
+      satSum += sat;
+      colored++;
+      let hue = 0;
+      if (delta) {
+        if (max === pr) hue = ((pg - pb) / delta) % 6;
+        else if (max === pg) hue = (pb - pr) / delta + 2;
+        else hue = (pr - pg) / delta + 4;
+        hue *= 60; if (hue < 0) hue += 360;
+      }
+      const family = hueColorFamily(hue, sat, light);
+      if (family) familyCounts.set(family, (familyCounts.get(family) || 0) + 1);
+      if (WARM_FAMILIES.has(family)) warmPx++;
+      else if (COOL_FAMILIES.has(family)) coolPx++;
+    }
+    const pixels = data.length / 4;
+    const light = lightSum / pixels;
+    // 饱和度取有彩像素的平均；整张都无彩色时才是 0。这样一张白底主题不会被
+    // 大量白像素稀释成「低饱和」误判——白底主题本来就由亮度判成白色系。
+    const saturation = colored ? satSum / colored : 0;
+    let colorFamily = "", colorCount = 0;
+    for (const [family, count] of familyCounts) if (count > colorCount) { colorCount = count; colorFamily = family; }
+    const warm = warmPx !== coolPx ? warmPx > coolPx : (colorFamily ? WARM_FAMILIES.has(colorFamily) : prWarmFallback(data));
+    // hueStrength 表示主色系的「像素占比」，供 toneFamilies 判断是否够集中。
+    const hueStrength = colored ? colorCount / colored : 0;
+    return {light, saturation, warm, hue: 0, hueStrength, colorFamily};
+  } catch { return null; }
+}
+function prWarmFallback(data) {
+  let r = 0, b = 0;
+  for (let index = 0; index < data.length; index += 4) { r += data[index]; b += data[index + 2]; }
+  return r >= b;
+}
+
 async function composeThemePreviewBlob(entries, codec) {
   if (!Array.isArray(entries) || typeof createImageBitmap !== "function") return null;
   const allImages = entries
@@ -2381,56 +2440,14 @@ async function composeThemePreviewBlob(entries, codec) {
     context.lineTo(x + r, y + height); context.quadraticCurveTo(x, y + height, x, y + height - r);
     context.lineTo(x, y + r); context.quadraticCurveTo(x, y, x + r, y); context.closePath();
   };
-  // 取一次 32x32 缩略统计平均色：亮度、饱和度、冷暖决定自动分类。
+  // 统一走 sampleToneFromPixels：逐像素统计色系/饱和度，不再对平均色算。
   const sampleTone = () => {
-    try {
-      const sample = document.createElement("canvas");
-      sample.width = 48; sample.height = 48;
-      const sampleContext = sample.getContext("2d", {willReadFrequently: true});
-      if (!sampleContext) return null;
-      sampleContext.drawImage(canvas, 0, 0, 48, 48);
-      const data = sampleContext.getImageData(0, 0, 48, 48).data;
-      let r = 0, g = 0, b = 0;
-      // 色系识别：只对有彩度、亮度适中的像素统计色相，避免白底/黑底/文字把
-      // 结果带偏。每个色相区间累计“饱和度×亮度”权重，取最重的一档当主色系。
-      const hueBuckets = new Array(12).fill(0);
-      const familyBuckets = new Map();
-      for (let index = 0; index < data.length; index += 4) {
-        const pr = data[index], pg = data[index + 1], pb = data[index + 2];
-        r += pr; g += pg; b += pb;
-        const max = Math.max(pr, pg, pb), min = Math.min(pr, pg, pb);
-        const light = (0.299 * pr + 0.587 * pg + 0.114 * pb) / 255;
-        const sat = max ? (max - min) / max : 0;
-        if (sat < .16 || light < .09 || light > .93) continue;
-        let hue = 0;
-        const delta = max - min;
-        if (delta) {
-          if (max === pr) hue = ((pg - pb) / delta) % 6;
-          else if (max === pg) hue = (pb - pr) / delta + 2;
-          else hue = (pr - pg) / delta + 4;
-          hue *= 60; if (hue < 0) hue += 360;
-        }
-        const weight = sat * Math.min(1, Math.max(.25, light));
-        hueBuckets[Math.min(11, Math.floor(hue / 30))] += weight;
-        const family = hueColorFamily(hue, sat, light);
-        if (family) familyBuckets.set(family, (familyBuckets.get(family) || 0) + weight);
-      }
-      const pixels = data.length / 4;
-      r /= pixels; g /= pixels; b /= pixels;
-      const max = Math.max(r, g, b), min = Math.min(r, g, b);
-      const dominantHue = hueBuckets.indexOf(Math.max(...hueBuckets));
-      const dominantFamily = familyBuckets.size
-        ? [...familyBuckets].sort((a, b2) => b2[1] - a[1])[0][0]
-        : "";
-      return {
-        light: (0.299 * r + 0.587 * g + 0.114 * b) / 255,
-        saturation: max ? (max - min) / max : 0,
-        warm: r >= b + 8,
-        hue: dominantHue * 30 + 15,
-        hueStrength: Math.max(...hueBuckets),
-        colorFamily: dominantFamily,
-      };
-    } catch { return null; }
+    const sample = document.createElement("canvas");
+    sample.width = 48; sample.height = 48;
+    const sampleContext = sample.getContext("2d", {willReadFrequently: true});
+    if (!sampleContext) return null;
+    sampleContext.drawImage(canvas, 0, 0, 48, 48);
+    return sampleToneFromPixels(sampleContext.getImageData(0, 0, 48, 48).data);
   };
   const largestImage = images.slice().sort((a, b) => (b.width * b.height) - (a.width * a.height))[0] || null;
   const libraryArt = Boolean(splash || shelf || card || carousel || (covers && covers.length));
@@ -2687,28 +2704,15 @@ async function composeRedPartPreviewBlob(entries, codec, mode) {
         for (const item of highlights) { card(item, columnX, y, columnWidth, height, 14); y += height + gap; }
       }
     }
-    // 阅读主题仍会自动分类，采样口径和主题预览保持一致（亮度 / 饱和 / 主色系）。
+    // 阅读主题也走同一套取色，避免和主题预览给出两个互相矛盾的结论。
     try {
       const sample = document.createElement("canvas");
       sample.width = 48; sample.height = 48;
       const sampleContext = sample.getContext("2d", {willReadFrequently: true});
       if (sampleContext) {
         sampleContext.drawImage(canvas, 0, 0, 48, 48);
-        const data = sampleContext.getImageData(0, 0, 48, 48).data;
-        let r = 0, g = 0, b = 0;
-        for (let index = 0; index < data.length; index += 4) { r += data[index]; g += data[index + 1]; b += data[index + 2]; }
-        const pixels = data.length / 4; r /= pixels; g /= pixels; b /= pixels;
-        const max = Math.max(r, g, b), min = Math.min(r, g, b);
-        let hue = 0; const delta = max - min;
-        if (delta) {
-          if (max === r) hue = ((g - b) / delta) % 6;
-          else if (max === g) hue = (b - r) / delta + 2;
-          else hue = (r - g) / delta + 4;
-          hue *= 60; if (hue < 0) hue += 360;
-        }
-        const light = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
-        const saturation = max ? (max - min) / max : 0;
-        try { entries.previewTone = {light, saturation, warm: hue < 90, colorFamily: hueColorFamily(hue, saturation, light), hueStrength: saturation > .18 ? 1.4 : 0}; } catch {}
+        const tone = sampleToneFromPixels(sampleContext.getImageData(0, 0, 48, 48).data);
+        if (tone) entries.previewTone = tone;
       }
     } catch {}
     const blob = await new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", .86));
@@ -3127,10 +3131,12 @@ function toneFamilies(tone) {
     else if (saturation >= TONE.highSat) list.push("高饱和");
     if (saturation < TONE.gray) list.push("灰色系");
   }
-  // 3) 色系：饱和度够、且色相集中才算，避免给接近灰的主题乱贴颜色。
+  // 3) 色系：主色系像素占比够（>= 12%）就认。旧阈值 1.2 是按 sat×亮度累加的
+  // 权重设的，新取色改成 0~1 的像素占比，必须同步改，否则色系永远判不出来。
+  // 极端明度（白/黑）不重复贴色系；灰色系由饱和度档负责，这里也不叠。
   const hueStrength = Number(tone?.hueStrength) || 0;
-  if (tone?.colorFamily && saturation >= TONE.hueMin && hueStrength > 1.2
-      && !["白色系", "黑色系", "灰色系"].includes(list[0])) {
+  if (tone?.colorFamily && !["白色系", "黑色系", "灰色系"].includes(tone.colorFamily)
+      && hueStrength >= .12 && !["白色系", "黑色系"].includes(list[0])) {
     if (!list.includes(tone.colorFamily)) list.push(tone.colorFamily);
   }
   // 4) 冷暖兜底：没有任何其它标签时，至少给一个冷暖倾向。
