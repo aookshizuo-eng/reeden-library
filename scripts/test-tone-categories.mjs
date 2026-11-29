@@ -32,6 +32,13 @@ assert.equal(hueColorFamily(335,.6,.7),'粉色系','335° 应判粉色系');
 assert.equal(hueColorFamily(350,.6,.7),'粉色系','350° 洋红应判粉色系');
 assert.equal(hueColorFamily(359,.6,.7),'红色系','359° 回到红色系');
 assert.equal(hueColorFamily(130,.6,.2),'绿色系','130° 深绿应判绿色系（绿荷潭）');
+// 棕色：中低明度、中低饱和的红橙。0~15° 的低饱和暖色在棕灰底主题里占大头，
+// 必须判棕色系，不能再塞进红色系或塌成灰色系。
+assert.equal(hueColorFamily(20,.14,.35),'棕色系','20° 棕灰底应判棕色系');
+assert.equal(hueColorFamily(8,.14,.35),'棕色系','8° 红棕应判棕色系');
+assert.equal(hueColorFamily(30,.4,.4),'棕色系','30° 中饱和暖棕应判棕色系');
+assert.equal(hueColorFamily(20,.8,.5),'橙色系','高饱和同色相是亮橙不是棕');
+assert.equal(hueColorFamily(20,.4,.8),'橙色系','高明度同色相是浅橙不是棕');
 
 // 明度极端值：白、黑、暗、明亮要各自分辨，不被色相带跑。
 assert.ok(families(.93,.05).includes('白色系'),'接近白应打白色系');
@@ -86,6 +93,10 @@ assert.equal(redMajor.colorFamily,'红色系','占比最多的红应是主色系
 // 低饱和灰粉：整片接近灰，应判低饱和/灰色系，不能硬贴成粉/红。
 const nearGray=sampleToneFromPixels(imageData(...fill([150,145,145],64)));
 assert.ok(toneFamilies(nearGray).includes('低饱和'),'近灰应低饱和');
+// 棕灰底主题：大面积低饱和棕 + 少量彩色主体，取色应落棕色系而非灰/红。
+const brownBg=sampleToneFromPixels(imageData(...fill([96,80,72],80),...fill([240,220,190],20)));
+assert.ok(brownBg.colorFamily==='棕色系',`棕灰底应判棕色系，实际 ${brownBg.colorFamily}`);
+assert.ok(toneFamilies(brownBg).includes('棕色系'),'棕灰底分类应含棕色系');
 
 // 白底 + 一小块红：亮度仍是白色系，不该被小块红色带成红色系。
 const whiteWithRed=sampleToneFromPixels(imageData(...fill([250,250,248],90),...fill([220,30,30],10)));

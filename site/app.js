@@ -2268,7 +2268,7 @@ function sampleToneFromPixels(data) {
     if (!data || data.length < 4) return null;
     const familyCounts = new Map();
     let lightSum = 0, satSum = 0, colored = 0, warmPx = 0, coolPx = 0;
-    const WARM_FAMILIES = new Set(["红色系", "橙色系", "黄色系", "粉色系"]);
+    const WARM_FAMILIES = new Set(["红色系", "棕色系", "橙色系", "黄色系", "粉色系"]);
     const COOL_FAMILIES = new Set(["绿色系", "青色系", "蓝色系", "蓝紫系", "紫色系"]);
     for (let index = 0; index < data.length; index += 4) {
       const pr = data[index], pg = data[index + 1], pb = data[index + 2];
@@ -2278,7 +2278,9 @@ function sampleToneFromPixels(data) {
       const sat = max ? delta / max : 0;
       lightSum += light;
       // 纯白/纯黑像素不参与色系统计：它们没有色相，却占面积大，会把主色系带偏。
-      if (sat < TONE.gray || light < .09 || light > .93) continue;
+      // 彩度门槛用 colorMin(.10) 而不是 gray(.16)：棕/褐像素饱和度常在 .1~.16，
+      // 用 .16 会把它们全跳过，棕色主题就只剩下「低饱和、灰色系」。
+      if (sat < TONE.colorMin || light < .09 || light > .93) continue;
       satSum += sat;
       colored++;
       let hue = 0;
@@ -3064,7 +3066,7 @@ function renderCompressionResults() {
    直觉一致。类别词表存在本地，可以随时增删；每个主题的分类写在记录的
    categories 字段里，跟着同步走。 */
 const THEME_CATEGORY_KEY = "reeden-theme-categories";
-const DEFAULT_THEME_CATEGORIES = ["暖色", "冷色", "暗色", "明亮", "低饱和", "高饱和", "阅读主题", "红色系", "橙色系", "黄色系", "绿色系", "青色系", "蓝色系", "蓝紫系", "紫色系", "粉色系", "灰色系", "黑色系", "白色系"];
+const DEFAULT_THEME_CATEGORIES = ["暖色", "冷色", "暗色", "明亮", "低饱和", "高饱和", "阅读主题", "红色系", "棕色系", "橙色系", "黄色系", "绿色系", "青色系", "蓝色系", "蓝紫系", "紫色系", "粉色系", "灰色系", "黑色系", "白色系"];
 // 色调分类统一阈值：所有档位共用一套常量，避免「取色用一个值、分类用另一个值」
 // 导致低饱和/高饱和、白/黑/明亮/暗色互相抢或都判不出来。
 const TONE = {
@@ -3073,6 +3075,7 @@ const TONE = {
   dark: .34,      // 亮度 < .34 → 暗色
   bright: .76,    // 亮度 > .76 → 明亮
   gray: .16,      // 饱和度 < .16 → 灰/白/黑（无明确色相）
+  colorMin: .10,  // 色相统计的最低彩度：棕/褐色饱和度常在 .1~.16，不能一刀切跳过
   lowSat: .22,    // 饱和度 < .22 → 低饱和
   highSat: .62,   // 饱和度 ≥ .62 → 高饱和
   hueMin: .25,    // 饱和度 ≥ .25 且色相集中才认色系（高于低饱和上限，避免重叠）
@@ -3091,9 +3094,14 @@ function saveThemeCategoryVocabulary(list) {
 }
 // 色相 → 色系。中文本地语境里粉/紫单独成系比并进红/蓝更直观。
 function hueColorFamily(hue, saturation = 1, light = .5) {
+  const h = ((Number(hue) || 0) % 360 + 360) % 360;
+  // 棕色/褐色 = 中低明度、中低饱和的红橙（hue 10~45，light .15~.62，sat .1~.55）。
+  // 必须在低饱和拦截之前：棕色平均饱和度常只有 .1~.16，先按 gray(.16) 判成灰
+  // 就永远出不来棕。饱和度高或明度高的是鲜红/亮橙，不算棕。
+  if (h >= 8 && h < 45 && light >= .15 && light <= .62
+      && saturation >= TONE.colorMin && saturation < .55) return "棕色系";
   // 饱和度低到看不出色相时，按明度归到白/黑/灰，而不是硬塞进某个颜色系。
   if (saturation < TONE.gray) return light >= TONE.white ? "白色系" : light <= TONE.black ? "黑色系" : "灰色系";
-  const h = ((Number(hue) || 0) % 360 + 360) % 360;
   // 粉/玫红在中文本地语境里自成一套：330~355 大片洋红都算粉色，别塞进红色。
   // 红只保留靠近 0° 的一段与 355° 之后。
   if (h < 12 || h >= 355) return "红色系";

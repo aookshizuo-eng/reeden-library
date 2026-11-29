@@ -13,3 +13,4 @@ node_modules/
 dist/
 dist-pages/
 .playwright-cli/
+.recolor-cache.json
