@@ -12,3 +12,4 @@ android/build/
 node_modules/
 dist/
 dist-pages/
+.playwright-cli/

@@ -27,6 +27,12 @@ const fill=(rgb,count)=>Array.from({length:count},()=>rgb);
 const families=(light,saturation,extra={})=>
   toneFamilies({light,saturation,hueStrength:saturation>.25?1.4:0,colorFamily:hueColorFamily(200,saturation,light),warm:false,...extra});
 
+// 色相边界：粉/玫红 320~355 必须归粉色系（守护甜心那种 335° 大片洋红不能再判红色）。
+assert.equal(hueColorFamily(335,.6,.7),'粉色系','335° 应判粉色系');
+assert.equal(hueColorFamily(350,.6,.7),'粉色系','350° 洋红应判粉色系');
+assert.equal(hueColorFamily(359,.6,.7),'红色系','359° 回到红色系');
+assert.equal(hueColorFamily(130,.6,.2),'绿色系','130° 深绿应判绿色系（绿荷潭）');
+
 // 明度极端值：白、黑、暗、明亮要各自分辨，不被色相带跑。
 assert.ok(families(.93,.05).includes('白色系'),'接近白应打白色系');
 assert.ok(families(.05,.05).includes('黑色系'),'接近黑应打黑色系');
@@ -38,9 +44,12 @@ assert.ok(families(.5,.80).includes('高饱和'),'高饱和要明确打出来');
 assert.ok(!families(.5,.40).includes('低饱和')&&!families(.5,.40).includes('高饱和'),'中等饱和不该打低/高饱和');
 // 灰色系：饱和度极低时按灰处理，而不是硬贴颜色。
 assert.ok(families(.5,.05).includes('灰色系'),'无饱和度应打灰色系');
-// 色系：饱和度够、色相集中才认，且白色主题不重复贴色系。
+// 色系：饱和度够、色相集中才认。白/黑主题若有明确主色系（亮粉卡通、墨绿荷叶）
+// 也要叠色系；只有看不出色相（灰色系）才不叠。
 assert.ok(families(.5,.7,{colorFamily:'蓝色系'}).includes('蓝色系'),'明确色相应打色系');
-assert.ok(!families(.93,.3,{colorFamily:'蓝色系'}).includes('蓝色系'),'白色主题不该再贴色系');
+assert.ok(families(.93,.3,{colorFamily:'蓝色系',hueStrength:.8}).includes('蓝色系'),'白色主题有明确主色系也该叠色系');
+assert.ok(families(.1,.5,{colorFamily:'绿色系',hueStrength:.7}).includes('绿色系'),'黑色主题有明确主色系也该叠色系');
+assert.ok(!families(.93,.3,{colorFamily:'蓝色系',hueStrength:.05}).includes('蓝色系'),'白底只有零星彩色不贴色系');
 // 冷暖兜底：没有其它标签时至少给一个冷暖。
 assert.equal(JSON.stringify(toneFamilies({light:.5,saturation:.3,hueStrength:0,warm:true})),'["暖色"]');
 // 主分类与全部分类一致，且档位齐全。

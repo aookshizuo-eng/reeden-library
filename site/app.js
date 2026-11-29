@@ -2302,7 +2302,9 @@ function sampleToneFromPixels(data) {
     for (const [family, count] of familyCounts) if (count > colorCount) { colorCount = count; colorFamily = family; }
     const warm = warmPx !== coolPx ? warmPx > coolPx : (colorFamily ? WARM_FAMILIES.has(colorFamily) : prWarmFallback(data));
     // hueStrength 表示主色系的「像素占比」，供 toneFamilies 判断是否够集中。
-    const hueStrength = colored ? colorCount / colored : 0;
+    // 分母用全部像素（含白/黑中性色），这样白底主题里一小块彩色不会因「在有彩
+    // 像素里占比高」被误判；而墨绿荷叶这种大面积深色本身就有彩，占比照样高。
+    const hueStrength = colorCount / pixels;
     return {light, saturation, warm, hue: 0, hueStrength, colorFamily};
   } catch { return null; }
 }
@@ -3092,16 +3094,18 @@ function hueColorFamily(hue, saturation = 1, light = .5) {
   // 饱和度低到看不出色相时，按明度归到白/黑/灰，而不是硬塞进某个颜色系。
   if (saturation < TONE.gray) return light >= TONE.white ? "白色系" : light <= TONE.black ? "黑色系" : "灰色系";
   const h = ((Number(hue) || 0) % 360 + 360) % 360;
-  if (h < 12 || h >= 345) return "红色系";
+  // 粉/玫红在中文本地语境里自成一套：330~355 大片洋红都算粉色，别塞进红色。
+  // 红只保留靠近 0° 的一段与 355° 之后。
+  if (h < 12 || h >= 355) return "红色系";
   if (h < 38) return "橙色系";
   if (h < 66) return "黄色系";
-  if (h < 95) return "绿色系";
-  if (h < 165) return "青色系";
+  if (h < 150) return "绿色系";   // 60~150 绿：120~150 的标准绿不能再判成青
+  if (h < 200) return "青色系";
   if (h < 200) return "蓝色系";
   if (h < 255) return "蓝紫系";
   if (h < 290) return "紫色系";
   if (h < 320) return "粉色系";
-  return "红色系";
+  return "粉色系"; // 320~355：粉/玫红
 }
 // 「阅读主题」这个分类只给 RED\x01 阅读配色包。加密应用主题（RED\x10）的目录
 // 是密文，预览可能只认出阅读背景，不能因此被归成阅读主题——否则主题库里的
@@ -3133,10 +3137,12 @@ function toneFamilies(tone) {
   }
   // 3) 色系：主色系像素占比够（>= 12%）就认。旧阈值 1.2 是按 sat×亮度累加的
   // 权重设的，新取色改成 0~1 的像素占比，必须同步改，否则色系永远判不出来。
-  // 极端明度（白/黑）不重复贴色系；灰色系由饱和度档负责，这里也不叠。
+  // 白色/黑色主题也可能是「深绿荷叶」「亮粉卡通」这种有明确色相的，极端明度
+  // 只是明度档，色系照样叠（墨绿主题 = 黑色系 + 绿色系）。只有灰色系（看不出
+  // 色相）才不叠色系。
   const hueStrength = Number(tone?.hueStrength) || 0;
   if (tone?.colorFamily && !["白色系", "黑色系", "灰色系"].includes(tone.colorFamily)
-      && hueStrength >= .12 && !["白色系", "黑色系"].includes(list[0])) {
+      && hueStrength >= .12 && !list.includes("灰色系")) {
     if (!list.includes(tone.colorFamily)) list.push(tone.colorFamily);
   }
   // 4) 冷暖兜底：没有任何其它标签时，至少给一个冷暖倾向。
