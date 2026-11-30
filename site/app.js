@@ -1453,6 +1453,15 @@ function backupProvider(){
 function backupProviderLabel(){return backupProvider()==='baidu'?'百度网盘':'123 云盘';}
 function baiduBackupFolder(){try{return localStorage.getItem(BAIDU_FOLDER_STORAGE_KEY)||'Red-Garden-Backup';}catch{return 'Red-Garden-Backup';}}
 function baiduBackupConnected(){try{return localStorage.getItem(BAIDU_CONNECTED_KEY)==='on';}catch{return false;}}
+// 授权状态是服务端事实（换设备/在别处连过都可能先于本机记录）。首次打开设置
+// 或首次备份时静默对齐一次，避免本地标记过期导致「明明连了却说没连」。
+let baiduStatusProbed=false;
+async function ensureBackupConnection(){
+  if(backupProvider()!=='baidu')return !!pan123BackupConfig().token;
+  if(baiduBackupConnected())return true;
+  const data=await refreshBaiduStatus(true).catch(()=>null);
+  return !!data?.connected;
+}
 function backupConnectionReady(){return backupProvider()==='baidu'?baiduBackupConnected():!!pan123BackupConfig().token;}
 let backupPhaseActive=false;
 const deferredPan123=[];
@@ -1746,7 +1755,7 @@ async function backupOriginalToBaidu(record,codec,inMemoryBytes){
 }
 async function backupOriginalTo123(record,codec,inMemoryBytes,context){
   if(backupProvider()==='baidu'){
-    if(!baiduBackupConnected())return {error:'请先连接百度网盘'};
+    if(!baiduBackupConnected()&&!await ensureBackupConnection())return {error:'请先连接百度网盘'};
     try{return await backupOriginalToBaidu(record,codec,inMemoryBytes);}
     catch(error){
       if(transferController?.signal.aborted)return {paused:true};
@@ -1849,7 +1858,7 @@ async function retryPan123Backups(themes) {
   if(state.operation)return;await whenStorageReady();await ensureWriteAccess();
   let synced=0;try{synced=await flushPan123PendingResults();}catch{}
   if(synced)renderThemes();
-  if(!backupConnectionReady()){operationMessage($('#pan123BackupStatus'),`请先连接${backupProviderLabel()}。未备份的原包仍保留在本地或历史 R2 副本。`,true);return;}
+  if(!backupConnectionReady()&&!await ensureBackupConnection()){operationMessage($('#pan123BackupStatus'),`请先连接${backupProviderLabel()}。未备份的原包仍保留在本地或历史 R2 副本。`,true);return;}
   const targets=(Array.isArray(themes)?themes:state.themes).filter(pendingPan123Backup);
   if(!targets.length){operationMessage($('#pan123BackupStatus'),'所选主题没有待补备份的原包');return;}
   setView('import');setOperation('backup-123');
@@ -1860,7 +1869,7 @@ async function retryOnePan123Backup(theme, button) {
   if(!theme||state.operation)return;
   await whenStorageReady();await ensureWriteAccess();
   const status=$('#themeDialogStatus'),providerLabel=backupProviderLabel();
-  if(!backupConnectionReady()){operationMessage(status,`请先连接${providerLabel}`,true);return;}
+  if(!backupConnectionReady()&&!await ensureBackupConnection()){operationMessage(status,`请先连接${providerLabel}`,true);return;}
   button.disabled=true;const label=button.textContent;button.textContent='补记中…';
   operationMessage(status,`正在查询 ${providerLabel} 并补记备份…`);
   setOperation('backup-123-one');
@@ -5586,6 +5595,7 @@ function refreshSettingsControls() {
     $('#settingsBaiduToggleRow').hidden=!browser;$('#baiduBackupControls').hidden=!baiduEnabled;
     $('#baiduSettingsSummary').textContent=!baiduEnabled?'已切换到 123 云盘':baiduBackupConnected()?'已连接百度网盘':'未连接，请先完成授权';
     $('#baiduBackupFolder').value=baiduBackupFolder();
+    if(baiduEnabled&&!baiduStatusProbed){baiduStatusProbed=true;refreshBaiduStatus(true).catch(()=>{baiduStatusProbed=false;});}
   }
   $('#pan123BrowserLoginMethods').hidden=!browser;$('#pan123LocalLoginMethods').hidden=browser;
   $('#pan123PasswordDetails').hidden=browser;$('#pan123SessionDetails').hidden=browser;$('#pan123ProbeBlock').hidden=browser;
@@ -5848,7 +5858,10 @@ async function commitThemes(ids = [...selections.review]) {
       transferStage("加载压缩引擎", "");
       const codec = await browserCodec();
       // 原包只备份到 123 时不写 R2；未启用 123 则维持原行为，原包仍进 R2。
-      const backupOriginals = pan123BackupEnabled();
+      let backupOriginals = pan123BackupEnabled();
+      // 本地「已连接」标记可能还没对齐（换设备、刚在别处授权）。开启备份时
+      // 先向服务端确认一次，别让整批原包因为一个过期标记就不备份。
+      if(!backupOriginals && backupProvider()==='baidu' && $('#backupTo123')?.checked!==false) backupOriginals = await ensureBackupConnection();
       let finished = 0;
       const started=performance.now();
       const width=Math.min(3,processingConcurrency(),selected.some(item=>(item.file?.size||0)>32*1024*1024)?((Number(navigator.deviceMemory)||4)>=8?2:1):3);
