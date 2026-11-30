@@ -154,7 +154,10 @@ try{
   // 稍后 123 目录可见了：点「继续补记」应翻页命中并补记成功，不再重传。
   uploaded=pendingUpload;conflictMode=false;
   await p.locator('#themeDialogBody [data-retry-123]').click();
-  await p.waitForFunction(()=>/123 备份成功/.test(document.querySelector('#themeDialogStatus')?.textContent||''),{},{timeout:30000});
+  await p.waitForFunction(()=>/备份成功/.test(document.querySelector('#themeDialogStatus')?.textContent||''),{},{timeout:30000}).catch(async()=>{
+    console.log('DIAG_RETRY',JSON.stringify(await p.evaluate(()=>({status:document.querySelector('#themeDialogStatus')?.textContent||'',note:document.querySelector('#themeDialogBody .backup-retry-note')?.textContent||'',provider:localStorage.getItem('reeden-backup-provider'),connected:localStorage.getItem('reeden-baidu-connected')}))));
+    throw new Error('继续补记未成功');
+  });
   const recovered=await p.evaluate(async()=>{
     const token=localStorage.getItem('reeden-sync-write-token');
     const j=await (await fetch('/api/library?kind=theme',{headers:{Authorization:'Bearer '+token}})).json();

@@ -1,0 +1,143 @@
+// Worker 侧百度原包备份回归：用 mock 上游验证 OAuth(oob) → 查重 → 预上传 →
+// 分片 → 创建文件 → 结果写回 → 恢复补记 → 令牌刷新的完整链路。
+import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import {handle} from '../pages/worker-api.js';
+import {MemoryR2} from './test-memory-r2.mjs';
+
+const origin = 'https://red-garden-sync.pages.dev';
+const bucket = new MemoryR2();
+const env = {
+  ASSETS: bucket, SYNC_WRITE_TOKEN: 'test-token', ALLOWED_ORIGINS: origin,
+  BAIDU_APP_KEY: 'appkey1234567890', BAIDU_SECRET_KEY: 'super-secret-should-never-leak', BAIDU_APP_NAME: 'RedGarden',
+};
+const md5 = bytes => createHash('md5').update(bytes).digest('hex');
+const calls = [];
+let remoteFile = null;
+let refreshCount = 0;
+
+async function mockFetch(url, options = {}) {
+  const u = new URL(String(url));
+  const body = options.body instanceof URLSearchParams ? Object.fromEntries(options.body) : {};
+  if (u.hostname === 'openapi.baidu.com') {
+    calls.push({kind: 'oauth', grant: body.grant_type || u.searchParams.get('grant_type')});
+    if ((body.grant_type || u.searchParams.get('grant_type')) === 'refresh_token') {
+      refreshCount++;
+      return new Response(JSON.stringify({access_token: 'at-refreshed', refresh_token: 'rt-refreshed', expires_in: 2592000}), {status: 200});
+    }
+    return new Response(JSON.stringify({access_token: 'at-1', refresh_token: 'rt-1', expires_in: 2592000, baidu_user_name: '会员账号', scope: 'basic netdisk'}), {status: 200});
+  }
+  if (u.pathname.includes('/xpan/file')) {
+    const method = u.searchParams.get('method') || body.method;
+    if (method === 'list') {
+      calls.push({kind: 'list'});
+      return new Response(JSON.stringify({errno: 0, list: remoteFile ? [remoteFile] : [], has_more: 0}), {status: 200});
+    }
+    if (method === 'precreate') {
+      calls.push({kind: 'precreate', blocks: JSON.parse(body.block_list), rtype: body.rtype, path: body.path});
+      return new Response(JSON.stringify({errno: 0, uploadid: 'upload-id-1', return_type: 0, block_list: [0, 0]}), {status: 200});
+    }
+    if (method === 'create') {
+      calls.push({kind: 'create', blocks: JSON.parse(body.block_list), rtype: body.rtype, uploadid: body.uploadid});
+      remoteFile = {path: body.path, server_filename: String(body.path).split('/').pop(), isdir: 0, size: Number(body.size), fs_id: 'fs-123', md5: 'whole-md5'};
+      return new Response(JSON.stringify({errno: 0, fs_id: 'fs-123', path: body.path, size: Number(body.size)}), {status: 200});
+    }
+  }
+  if (u.hostname === 'd.pcs.baidu.com') {
+    calls.push({kind: 'part', partseq: Number(u.searchParams.get('partseq'))});
+    const chunk = await options.body.get('file').arrayBuffer();
+    return new Response(JSON.stringify({errno: 0, md5: md5(Buffer.from(chunk))}), {status: 200});
+  }
+  throw new Error(`未预期的外部请求：${url}`);
+}
+
+async function call(path, {method = 'GET', body, headers = {}} = {}) {
+  const request = new Request(origin + path, {method, headers: {Origin: origin, Authorization: 'Bearer test-token', ...headers}, body});
+  const response = await handle(request, env, mockFetch);
+  const text = await response.text();
+  let data; try { data = JSON.parse(text); } catch { data = text; }
+  return {status: response.status, data, text};
+}
+
+// 共享库里放一条待备份主题，结果写回要真的落到记录上。
+await bucket.put('system/library-v1.json', JSON.stringify({version: 1, revision: 'test', records: [{
+  kind: 'theme', id: 'theme-baidu-test', name: '百度备份测试', original_url: 'originals/test.red', original_sha256: 'sha',
+  original_size: 5 * 1024 * 1024 + 123, original_md5: '', saved_to_cloud: true,
+}]}));
+
+const config = await call('/api/backup/baidu/config');
+assert.equal(config.status, 200);
+assert.equal(config.data.configured, true);
+assert.equal(config.data.appKeyMasked.includes('secret'), false);
+assert.equal(config.data.redirectUri, 'oob');
+
+const authorize = await call('/api/backup/baidu/authorize');
+assert.equal(authorize.status, 200);
+assert.match(authorize.data.url, /client_id=appkey1234567890/);
+assert.match(authorize.data.url, /redirect_uri=oob/);
+
+const token = await call('/api/backup/baidu/token', {method: 'POST', body: JSON.stringify({code: 'auth-code-1'})});
+assert.equal(token.status, 200);
+assert.equal(token.data.connected, true);
+assert.equal(token.data.name, '会员账号');
+assert.doesNotMatch(token.text, /super-secret-should-never-leak/);
+
+const status = await call('/api/backup/baidu/status');
+assert.equal(status.data.connected, true);
+assert.doesNotMatch(status.text, /at-1|rt-1|super-secret/);
+
+const check = await call('/api/backup/baidu/check', {method: 'POST', body: JSON.stringify({name: '百度备份测试.red', size: 5 * 1024 * 1024 + 123, md5: 'x'.repeat(32)})});
+assert.equal(check.data.exists, false);
+
+const payload = Buffer.alloc(5 * 1024 * 1024 + 123, 7);
+const chunkSize = 4 * 1024 * 1024;
+const blocks = [md5(payload.subarray(0, chunkSize)), md5(payload.subarray(chunkSize))];
+const upload = await call('/api/backup/baidu/upload', {method: 'POST', body: payload, headers: {
+  'Content-Type': 'application/octet-stream',
+  'X-Baidu-Filename': encodeURIComponent('百度备份测试.red'),
+  'X-Baidu-Size': String(payload.length),
+  'X-Baidu-MD5': md5(payload),
+  'X-Baidu-SHA256': 'a'.repeat(64),
+  'X-Baidu-Blocks': JSON.stringify(blocks),
+}});
+assert.equal(upload.status, 200, upload.text);
+assert.equal(upload.data.ok, true);
+assert.equal(upload.data.fs_id, 'fs-123');
+assert.equal(calls.filter(item => item.kind === 'precreate').length, 1);
+assert.equal(calls.filter(item => item.kind === 'part').length, 2);
+assert.deepEqual(calls.filter(item => item.kind === 'part').map(item => item.partseq), [0, 1]);
+const create = calls.find(item => item.kind === 'create');
+assert.deepEqual(create.blocks, [md5(payload.subarray(0, chunkSize)), md5(payload.subarray(chunkSize))]);
+assert.equal(create.rtype, '3');
+
+const result = await call('/api/backup/baidu/result', {method: 'POST', body: JSON.stringify({theme_id: 'theme-baidu-test', md5: md5(payload), result: upload.data})});
+assert.equal(result.status, 200, result.text);
+assert.equal(result.data.item.original_baidu.key, '/apps/RedGarden/Red-Garden-Backup/百度备份测试.red');
+assert.equal(result.data.item.original_baidu_error, '');
+
+// 恢复场景：本地字节丢失，目录里已有文件 → 直接幂等补记，不再 precreate/PUT。
+const before = calls.length;
+const resumed = await call('/api/backup/baidu/upload', {method: 'POST', body: payload, headers: {
+  'Content-Type': 'application/octet-stream',
+  'X-Baidu-Filename': encodeURIComponent('百度备份测试.red'),
+  'X-Baidu-Size': String(payload.length),
+  'X-Baidu-MD5': md5(payload),
+  'X-Baidu-Blocks': JSON.stringify(blocks),
+}});
+assert.equal(resumed.data.reused, true);
+assert.equal(calls.length, before + 1, '命中已有文件时只允许列目录，不得重新上传');
+
+// 令牌过期：下一次查询应自动刷新，且刷新值写回 R2。
+const stored = JSON.parse(await (await bucket.get('system/baidu-backup-oauth.json')).text());
+stored.expires_at = Date.now() - 1000;
+await bucket.put('system/baidu-backup-oauth.json', JSON.stringify(stored));
+const afterRefresh = await call('/api/backup/baidu/check', {method: 'POST', body: JSON.stringify({name: '百度备份测试.red', size: payload.length})});
+assert.equal(afterRefresh.data.exists, true);
+assert.equal(refreshCount, 1);
+const refreshed = JSON.parse(await (await bucket.get('system/baidu-backup-oauth.json')).text());
+assert.equal(refreshed.access_token, 'at-refreshed');
+
+const denied = await handle(new Request(origin + '/api/backup/baidu/status', {headers: {Origin: origin}}), env, mockFetch);
+assert.equal(denied.status, 401);
+
+console.log('PASS: 百度网盘 OAuth、分片上传、幂等补记、令牌刷新与结果写回全部通过。');

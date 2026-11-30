@@ -1450,6 +1450,252 @@ async function listPan123Backups(request, env, fetchImpl = fetch) {
       truncated: pages >= 10}, 200, request, env);
   } catch (error) { return json({ok: false, error: error?.message || "123 备份清单读取失败"}, 422, request, env); }
 }
+// ── 百度网盘原包备份 ──────────────────────────────────────────────────────────
+// 百度官方明确不支持上传接口跨域，字节必须经 Worker 中转；123 那套浏览器直连
+// 不能复用。AppKey/SecretKey/应用名只从 Worker secret 读取，绝不写进仓库。
+const BAIDU_OAUTH_KEY = "system/baidu-backup-oauth.json";
+const BAIDU_FILE_API = "https://pan.baidu.com/rest/2.0/xpan/file";
+const BAIDU_UPLOAD_API = "https://d.pcs.baidu.com/rest/2.0/pcs/superfile2";
+const BAIDU_TOKEN_API = "https://openapi.baidu.com/oauth/2.0/token";
+const BAIDU_AUTHORIZE_API = "https://openapi.baidu.com/oauth/2.0/authorize";
+const BAIDU_BLOCK_SIZE = 4 * 1024 * 1024;
+function baiduConfig(env) {
+  const appKey = String(env.BAIDU_APP_KEY || "").trim();
+  const secretKey = String(env.BAIDU_SECRET_KEY || "").trim();
+  const appName = String(env.BAIDU_APP_NAME || "").trim();
+  return {appKey, secretKey, appName, configured: Boolean(appKey && secretKey && appName)};
+}
+function baiduNeedConfig() { throw problem(503, "百度网盘尚未配置：请在 Worker 设置 BAIDU_APP_KEY / BAIDU_SECRET_KEY / BAIDU_APP_NAME"); }
+async function baiduReadToken(env) {
+  const object = await env.ASSETS.get(BAIDU_OAUTH_KEY);
+  return object ? JSON.parse(await object.text()) : null;
+}
+async function baiduWriteToken(env, token) {
+  await env.ASSETS.put(BAIDU_OAUTH_KEY, JSON.stringify(token), {httpMetadata: {contentType: "application/json"}});
+}
+async function baiduFetch(url, options, fetchImpl, timeoutMs = 45000) {
+  const response = await fetchImpl(url, {...options, signal: AbortSignal.timeout(timeoutMs)});
+  return response;
+}
+async function baiduResponseJson(response, label) {
+  const text = await response.text();
+  let data;
+  try { data = JSON.parse(text); } catch { throw problem(502, `${label} 返回非 JSON：${text.slice(0, 160)}`); }
+  const errno = Number(data.errno ?? data.error_code ?? 0);
+  if (!response.ok || errno !== 0) throw problem(502, `${label}失败（${errno || response.status}）：${String(data.error_msg || data.error_description || data.error || "").slice(0, 300)}`);
+  return data;
+}
+async function baiduAccessToken(env, fetchImpl, forceRefresh = false) {
+  const config = baiduConfig(env); if (!config.configured) baiduNeedConfig();
+  let token = await baiduReadToken(env);
+  if (!token?.access_token) throw problem(401, "尚未授权百度网盘，请先完成授权并回填授权码");
+  if (!forceRefresh && Number(token.expires_at) > Date.now() + 5 * 60 * 1000) return token.access_token;
+  if (!token.refresh_token) throw problem(401, "百度授权已过期，请重新授权");
+  const query = new URLSearchParams({grant_type: "refresh_token", refresh_token: token.refresh_token, client_id: config.appKey, client_secret: config.secretKey});
+  let data;
+  try { data = await baiduResponseJson(await baiduFetch(`${BAIDU_TOKEN_API}?${query}`, {method: "GET"}, fetchImpl), "百度令牌刷新"); }
+  catch (error) { throw problem(401, `百度授权已过期，请重新授权（${error.message}）`); }
+  if (!data.access_token) throw problem(401, "百度令牌刷新未返回 access_token，请重新授权");
+  token = {...token, access_token: data.access_token, refresh_token: data.refresh_token || token.refresh_token, expires_at: Date.now() + (Number(data.expires_in) || 30 * 86400) * 1000, updated_at: new Date().toISOString()};
+  await baiduWriteToken(env, token);
+  return token.access_token;
+}
+function baiduBackupFolder(request) {
+  const raw = request.headers.get("X-Baidu-Folder");
+  return (raw === null ? "Red-Garden-Backup" : headerText(raw).trim()).replace(/^\/+|\/+$/g, "").slice(0, 120) || "Red-Garden-Backup";
+}
+function baiduRemoteDir(env, request) {
+  const config = baiduConfig(env); if (!config.configured) baiduNeedConfig();
+  if (/[\/\\]/.test(config.appName)) throw problem(500, "BAIDU_APP_NAME 不能包含斜杠");
+  const folder = baiduBackupFolder(request);
+  if (/[\/\\]/.test(folder)) throw problem(400, "备份目录不能包含斜杠");
+  return `/apps/${config.appName}/${folder}`;
+}
+// 百度目录接口每页最多 1000 条；库里有两千多个原包，只查第一页会在恢复时
+// 漏判已上传文件并重复上传。这里按 start 游标翻页，命中即停。
+async function baiduListPage(dir, start, accessToken, fetchImpl) {
+  const query = new URLSearchParams({method: "list", access_token: accessToken, dir, start: String(start), limit: "1000", order: "name", desc: "0", web: "0"});
+  return baiduResponseJson(await baiduFetch(`${BAIDU_FILE_API}?${query}`, {method: "GET", headers: {"User-Agent": "pan.baidu.com"}}, fetchImpl), "百度目录查询");
+}
+async function baiduPageItems(data) { return Array.isArray(data.list) ? data.list : []; }
+async function baiduFindFile(dir, name, accessToken, fetchImpl) {
+  const path = `${dir}/${name}`;
+  let start = 0;
+  for (let page = 0; page < 10; page++) {
+    const data = await baiduListPage(dir, start, accessToken, fetchImpl);
+    const list = await baiduPageItems(data);
+    const hit = list.find(item => item && (String(item.path) === path || String(item.server_filename) === name && Number(item.isdir) === 0));
+    if (hit) return hit;
+    if (!list.length || !data.has_more) return null;
+    start += list.length;
+  }
+  return null;
+}
+function baiduForm(fields) {
+  const body = new URLSearchParams();
+  for (const [key, value] of Object.entries(fields)) if (value !== undefined && value !== null) body.set(key, String(value));
+  return body;
+}
+async function baiduSaveResult(env, source, result, error, md5) {
+  if (!source) return null;
+  return mutateLibraryIndex(env, async data => {
+    const current = data.records.find(item => item.kind === "theme" && item.id === source.id);
+    if (!current || current.original_url !== source.original_url) return null;
+    const updated = {...current, original_md5: md5, original_baidu: result || current.original_baidu || null,
+      original_baidu_error: result || current.original_baidu?.key ? "" : error || "", updated_at: new Date().toISOString()};
+    delete updated.record_sha256;
+    const bytes = new TextEncoder().encode(JSON.stringify(updated)), sha = await digestHex(bytes);
+    await env.ASSETS.put("records/" + sha + ".json", bytes, {httpMetadata: {contentType: "application/json"}});
+    updated.record_sha256 = sha; data.records[data.records.indexOf(current)] = updated; return updated;
+  });
+}
+function baiduWriteRoute(request, env, label) {
+  if (!originAllowed(request, env, {write: true})) return json({error: "Origin 不在允许列表中"}, 403, request, env);
+  if (!checkWriteToken(request, env)) return json({error: `${label}需要 SYNC_WRITE_TOKEN`}, 401, request, env, {"WWW-Authenticate": "Bearer"});
+  return null;
+}
+async function baiduRoutes(request, env, url, fetchImpl) {
+  const path = url.pathname, method = request.method;
+  if (path === "/api/backup/baidu/config" && method === "GET") {
+    const denied = baiduWriteRoute(request, env, "百度备份配置"); if (denied) return denied;
+    const config = baiduConfig(env);
+    return json({ok: true, provider: "baidu", configured: config.configured, appName: config.appName,
+      appKeyMasked: config.appKey ? `${config.appKey.slice(0, 4)}…${config.appKey.slice(-4)}` : "", redirectUri: "oob"}, 200, request, env);
+  }
+  if (path === "/api/backup/baidu/authorize" && method === "GET") {
+    const denied = baiduWriteRoute(request, env, "百度授权"); if (denied) return denied;
+    const config = baiduConfig(env); if (!config.configured) baiduNeedConfig();
+    const query = new URLSearchParams({response_type: "code", client_id: config.appKey, redirect_uri: "oob", scope: "basic netdisk", display: "page", state: crypto.randomUUID().slice(0, 8)});
+    return json({ok: true, url: `${BAIDU_AUTHORIZE_API}?${query}`}, 200, request, env);
+  }
+  if (path === "/api/backup/baidu/token" && method === "POST") {
+    const denied = baiduWriteRoute(request, env, "百度授权"); if (denied) return denied;
+    const config = baiduConfig(env); if (!config.configured) baiduNeedConfig();
+    let payload; try { payload = await request.json(); } catch { throw problem(400, "授权请求不是有效 JSON"); }
+    const code = String(payload?.code || "").trim();
+    if (!code || code.length > 512) return json({error: "缺少授权码"}, 400, request, env);
+    const query = new URLSearchParams({grant_type: "authorization_code", code, client_id: config.appKey, client_secret: config.secretKey, redirect_uri: "oob"});
+    const data = await baiduResponseJson(await baiduFetch(`${BAIDU_TOKEN_API}?${query}`, {method: "GET"}, fetchImpl), "百度授权码兑换");
+    if (!data.access_token) throw problem(502, "百度未返回 access_token");
+    const token = {access_token: data.access_token, refresh_token: data.refresh_token || "", expires_at: Date.now() + (Number(data.expires_in) || 30 * 86400) * 1000,
+      name: String(data.baidu_user_name || ""), scope: String(data.scope || ""), updated_at: new Date().toISOString()};
+    await baiduWriteToken(env, token);
+    return json({ok: true, connected: true, name: token.name, expires_at: token.expires_at}, 200, request, env);
+  }
+  if (path === "/api/backup/baidu/status" && method === "GET") {
+    const denied = baiduWriteRoute(request, env, "百度备份状态"); if (denied) return denied;
+    const config = baiduConfig(env), token = await baiduReadToken(env);
+    return json({ok: true, provider: "baidu", configured: config.configured, appName: config.appName,
+      connected: Boolean(token?.access_token), name: token?.name || "", expires_at: Number(token?.expires_at) || 0,
+      expired: Boolean(token?.expires_at && Number(token.expires_at) <= Date.now())}, 200, request, env);
+  }
+  if (path === "/api/backup/baidu/disconnect" && method === "POST") {
+    const denied = baiduWriteRoute(request, env, "断开百度网盘"); if (denied) return denied;
+    await env.ASSETS.delete(BAIDU_OAUTH_KEY);
+    return json({ok: true, connected: false}, 200, request, env);
+  }
+  if (path === "/api/backup/baidu/list" && method === "POST") {
+    const denied = baiduWriteRoute(request, env, "百度备份清单"); if (denied) return denied;
+    const config = baiduConfig(env); if (!config.configured) baiduNeedConfig();
+    const dir = baiduRemoteDir(env, request), accessToken = await baiduAccessToken(env, fetchImpl);
+    const raw = [];
+    let start = 0, truncated = false;
+    for (let page = 0; page < 10; page++) {
+      const data = await baiduListPage(dir, start, accessToken, fetchImpl);
+      const list = await baiduPageItems(data);
+      raw.push(...list);
+      if (!list.length || !data.has_more) break;
+      start += list.length;
+      truncated = page === 9;
+    }
+    const items = raw.map(item => ({name: String(item.server_filename || String(item.path || "").split("/").pop() || ""),
+      type: Number(item.isdir) === 1 ? "folder" : "file", bytes: Number(item.size) || 0,
+      fs_id: String(item.fs_id || ""), etag: String(item.md5 || ""),
+      created_at: String(item.ctime || ""), updated_at: String(item.mtime || "")})).filter(item => item.name);
+    const files = items.filter(item => item.type === "file");
+    return json({ok: true, provider: "baidu", connected: true, folder: baiduBackupFolder(request), folderExists: true,
+      appName: config.appName, items, fileCount: files.length, totalBytes: files.reduce((sum, item) => sum + item.bytes, 0),
+      truncated}, 200, request, env);
+  }
+  if (path === "/api/backup/baidu/check" && method === "POST") {
+    const denied = baiduWriteRoute(request, env, "百度备份查询"); if (denied) return denied;
+    const config = baiduConfig(env); if (!config.configured) baiduNeedConfig();
+    let payload; try { payload = await request.json(); } catch { throw problem(400, "查询请求不是有效 JSON"); }
+    const name = String(payload?.name || "").trim();
+    if (!name || /[\/\\]/.test(name)) return json({error: "文件名无效"}, 400, request, env);
+    const dir = baiduRemoteDir(env, request), accessToken = await baiduAccessToken(env, fetchImpl);
+    const found = await baiduFindFile(dir, name, accessToken, fetchImpl);
+    const expected = Number(payload?.size) || 0;
+    return json({ok: true, path: `${dir}/${name}`, exists: Boolean(found),
+      matches: Boolean(found && (!expected || Number(found.size) === expected)),
+      item: found ? {path: found.path, fs_id: String(found.fs_id || ""), size: Number(found.size) || 0, md5: String(found.md5 || "")} : null}, 200, request, env);
+  }
+  if (path === "/api/backup/baidu/upload" && method === "POST") {
+    const denied = baiduWriteRoute(request, env, "百度原包备份"); if (denied) return denied;
+    const config = baiduConfig(env); if (!config.configured) baiduNeedConfig();
+    const name = headerText(request.headers.get("X-Baidu-Filename")).trim();
+    const size = Number(request.headers.get("X-Baidu-Size"));
+    const md5 = String(request.headers.get("X-Baidu-MD5") || "").toLowerCase();
+    const sha256 = String(request.headers.get("X-Baidu-SHA256") || "").toLowerCase();
+    let blocks = [];
+    try { blocks = JSON.parse(request.headers.get("X-Baidu-Blocks") || "[]"); } catch { return json({error: "分片校验值格式无效"}, 400, request, env); }
+    if (!name || /[\/\\]/.test(name)) return json({error: "文件名无效"}, 400, request, env);
+    if (!/^[a-f0-9]{32}$/.test(md5)) return json({error: "缺少有效的 MD5 校验值"}, 400, request, env);
+    const bytes = new Uint8Array(await request.arrayBuffer());
+    if (!bytes.length || bytes.length !== size) return json({error: "原包大小与请求头不一致"}, 400, request, env);
+    const expectedParts = Math.max(1, Math.ceil(size / BAIDU_BLOCK_SIZE));
+    const validBlocks = Array.isArray(blocks) && blocks.length === expectedParts && blocks.every(item => /^[a-f0-9]{32}$/.test(String(item)));
+    if (!validBlocks) return json({error: `分片校验值数量应为 ${expectedParts}`}, 400, request, env);
+    const dir = baiduRemoteDir(env, request), remotePath = `${dir}/${name}`;
+    let accessToken = await baiduAccessToken(env, fetchImpl);
+    const found = await baiduFindFile(dir, name, accessToken, fetchImpl);
+    if (found && Number(found.size) === size) {
+      return json({ok: true, provider: "baidu", key: remotePath, path: remotePath, fs_id: String(found.fs_id || ""), bytes: size, sha256, reused: true, verified: true}, 200, request, env);
+    }
+    const precreateFields = {method: "precreate", access_token: accessToken, path: remotePath, size: String(size), isdir: "0",
+      block_list: JSON.stringify(blocks), rtype: "3", autoinit: "1", content_md5: md5, local_ctime: Math.floor(Date.now() / 1000), local_mtime: Math.floor(Date.now() / 1000)};
+    let precreate;
+    try {
+      precreate = await baiduResponseJson(await baiduFetch(BAIDU_FILE_API, {method: "POST", headers: {"User-Agent": "pan.baidu.com", "Content-Type": "application/x-www-form-urlencoded"}, body: baiduForm(precreateFields)}, fetchImpl), "百度预上传");
+    } catch (error) {
+      // 令牌在长批次中途过期时，上游会回 401/31034；刷新一次再试，避免整批误停。
+      if (!/401|31034|过期|expired/i.test(error.message)) throw error;
+      accessToken = await baiduAccessToken(env, fetchImpl, true);
+      precreateFields.access_token = accessToken;
+      precreate = await baiduResponseJson(await baiduFetch(BAIDU_FILE_API, {method: "POST", headers: {"User-Agent": "pan.baidu.com", "Content-Type": "application/x-www-form-urlencoded"}, body: baiduForm(precreateFields)}, fetchImpl), "百度预上传");
+    }
+    const uploadid = String(precreate.uploadid || "");
+    if (!uploadid) throw problem(502, "百度预上传未返回 uploadid");
+    const uploadedMd5 = [...blocks];
+    if (Number(precreate.return_type) !== 2) {
+      for (let index = 0; index < expectedParts; index++) {
+        const chunk = bytes.subarray(index * BAIDU_BLOCK_SIZE, Math.min(size, (index + 1) * BAIDU_BLOCK_SIZE));
+        const query = new URLSearchParams({method: "upload", access_token: accessToken, type: "tmpfile", path: remotePath, uploadid, partseq: String(index)});
+        const form = new FormData(); form.set("file", new Blob([chunk], {type: "application/octet-stream"}), name);
+        const uploaded = await baiduResponseJson(await baiduFetch(`${BAIDU_UPLOAD_API}?${query}`, {method: "POST", headers: {"User-Agent": "pan.baidu.com"}, body: form}, fetchImpl), `百度分片上传 ${index + 1}/${expectedParts}`);
+        if (uploaded.md5) uploadedMd5[index] = String(uploaded.md5);
+      }
+    }
+    const createFields = {method: "create", access_token: accessToken, path: remotePath, size: String(size), isdir: "0",
+      block_list: JSON.stringify(uploadedMd5), uploadid, rtype: "3", local_ctime: Math.floor(Date.now() / 1000), local_mtime: Math.floor(Date.now() / 1000), mode: "3"};
+    const created = await baiduResponseJson(await baiduFetch(BAIDU_FILE_API, {method: "POST", headers: {"User-Agent": "pan.baidu.com", "Content-Type": "application/x-www-form-urlencoded"}, body: baiduForm(createFields)}, fetchImpl), "百度创建文件");
+    return json({ok: true, provider: "baidu", key: String(created.path || remotePath), path: String(created.path || remotePath), fs_id: String(created.fs_id || ""), bytes: size, sha256, reused: false, verified: Boolean(created.fs_id)}, 200, request, env);
+  }
+  if (path === "/api/backup/baidu/result" && method === "POST") {
+    const denied = baiduWriteRoute(request, env, "百度备份结果写回"); if (denied) return denied;
+    let payload; try { payload = await request.json(); } catch { throw problem(400, "备份结果不是有效 JSON"); }
+    const themeId = String(payload?.theme_id || ""), md5 = String(payload?.md5 || "").toLowerCase();
+    const error = String(payload?.error || "").slice(0, 500);
+    const result = payload?.result && typeof payload.result === "object" ? payload.result : null;
+    if (!themeId || !/^[a-f0-9]{32}$/.test(md5)) return json({error: "缺少主题 id 或有效的 MD5 校验值"}, 400, request, env);
+    const source = (await latestLibraryRecords(env, "theme")).find(item => String(item.id) === themeId);
+    if (!source) return json({error: "主题记录不存在"}, 404, request, env);
+    const item = await baiduSaveResult(env, source, result?.ok ? result : null, error || (result?.ok ? "" : "百度直连备份未完成"), md5);
+    if (!item) return json({ok: false, error: "备份结果未能写回共享库：记录已变更，请重试"}, 409, request, env);
+    return json({ok: true, item}, 200, request, env);
+  }
+  return null;
+}
 async function savePan123Result(env,source,result,error,md5) {
   if(!source)return null;
   return mutateLibraryIndex(env,async data=>{
@@ -1612,7 +1858,7 @@ async function maintenance(request,env) {
   await env.ASSETS.delete('system/cleanup-'+plan.id+'.json');return json({ok:true,deleted,skipped},200,request,env);
 }
 
-async function routeRequest(request, env) {
+async function routeRequest(request, env, fetchImpl = fetch) {
   const url = new URL(request.url);
   if (request.method === "OPTIONS") {
     if (!originAllowed(request, env)) return response("", 403, request, env);
@@ -1647,6 +1893,7 @@ async function routeRequest(request, env) {
   }
   if (url.pathname === "/api/backup/123/result" && request.method === "POST") return savePan123DirectResult(request, env);
   if (url.pathname === "/api/backup/123" && request.method === "POST") return backupOriginalTo123(request, env);
+  if (url.pathname.startsWith("/api/backup/baidu/")) return baiduRoutes(request, env, url, fetchImpl);
   const classificationUpdate = url.pathname.match(/^\/api\/(assets|themes|fonts)\/([^/]+)$/);
   if (classificationUpdate && request.method === "PATCH") {
     const kind = classificationUpdate[1] === "assets" ? "asset" : classificationUpdate[1] === "themes" ? "theme" : "font";
@@ -1670,8 +1917,8 @@ async function routeRequest(request, env) {
   return getObject(request, env, spec);
 }
 
-export async function handle(request,env) {
-  try{return await routeRequest(request,env);}catch(error){return json({error:error?.message||'请求失败'},error?.status||500,request,env);}
+export async function handle(request,env,fetchImpl = fetch) {
+  try{return await routeRequest(request,env,fetchImpl);}catch(error){return json({error:error?.message||'请求失败'},error?.status||500,request,env);}
 }
 export default {fetch: handle};
 

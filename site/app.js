@@ -1437,6 +1437,23 @@ function pan123BackupConfig() {
   try { return {token: localStorage.getItem(PAN123_TOKEN_STORAGE_KEY) || "", folder: localStorage.getItem(PAN123_FOLDER_STORAGE_KEY) || "Red-Garden-Backup"}; }
   catch { return {token: "", folder: "Red-Garden-Backup"}; }
 }
+// 原包备份默认走百度（有会员、容量够）。123 代码保留给存量记录与显式切换，
+// 但新备份不再依赖 123——它现在不允许第三方上传。
+const BACKUP_PROVIDER_KEY = "reeden-backup-provider";
+const BAIDU_FOLDER_STORAGE_KEY = "reeden-baidu-folder";
+const BAIDU_CONNECTED_KEY = "reeden-baidu-connected";
+function backupProvider(){
+  try{
+    const saved=localStorage.getItem(BACKUP_PROVIDER_KEY);
+    if(saved==='baidu'||saved==='123pan')return saved;
+    // 老用户没有 provider 设置：连着 123 就继续用 123，否则默认百度。
+    return localStorage.getItem(BAIDU_CONNECTED_KEY)==='on'?'baidu':(localStorage.getItem(PAN123_TOKEN_STORAGE_KEY)?'123pan':'baidu');
+  }catch{return 'baidu';}
+}
+function backupProviderLabel(){return backupProvider()==='baidu'?'百度网盘':'123 云盘';}
+function baiduBackupFolder(){try{return localStorage.getItem(BAIDU_FOLDER_STORAGE_KEY)||'Red-Garden-Backup';}catch{return 'Red-Garden-Backup';}}
+function baiduBackupConnected(){try{return localStorage.getItem(BAIDU_CONNECTED_KEY)==='on';}catch{return false;}}
+function backupConnectionReady(){return backupProvider()==='baidu'?baiduBackupConnected():!!pan123BackupConfig().token;}
 let backupPhaseActive=false;
 const deferredPan123=[];
 // 整批提交时 123 备份延后到 commitSelection 末尾；这类主题的本地恢复副本
@@ -1447,8 +1464,15 @@ const deferredBackupCleanup=[];
 const backupByteStash=new Map();
 // 恢复/跨设备续传时既没有内存字节也没有 R2 原包，但记录里仍保留 original_md5
 // 和文件名，可以直接查 123 目录确认是否已上传并补记结果；不能把这些记录过滤掉。
-function pendingPan123Backup(record){return !record.original_123?.key&&(backupByteStash.has(record.id)||!!record.original_url||!!record.original_md5);}
-function pan123BackupEnabled(){return !!pan123BackupConfig().token && $('#backupTo123')?.checked!==false;}
+function pendingPan123Backup(record){
+  // 已有 123 备份的记录也算已备份，切换 provider 不会把几千个原包重传一遍。
+  const saved=originalBackupKey(record);
+  return !saved&&(backupByteStash.has(record.id)||!!record.original_url||!!record.original_md5);
+}
+function originalBackupKey(record){return record.original_baidu?.key||record.original_123?.key||'';}
+function originalBackupError(record){return backupProvider()==='baidu'?(record.original_baidu_error||''):(record.original_123_error||'');}
+function resultEndpoint(provider){return provider==='baidu'?'/api/backup/baidu/result':'/api/backup/123/result';}
+function pan123BackupEnabled(){return backupConnectionReady() && $('#backupTo123')?.checked!==false;}
 // 问题3：备份走的还是 Worker -> Cloudflare 海外出口 -> 123，这是慢+易失败的根因。
 // 登录/校验/列清单早已浏览器直连，唯独上传原包还留在海外中转。这里把控制面
 // （/b/api/*，CORS 全开）和数据面（presigned 节点 PUT，123 官方网页也是浏览器直传）
@@ -1479,7 +1503,7 @@ async function flushPan123PendingResults(){
   const remaining=[];
   for(const item of items){
     try{
-      const response=await transferFetch(apiUrl('/api/backup/123/result'),{method:'POST',headers:requestHeaders({'Content-Type':'application/json'}),body:JSON.stringify({theme_id:item.theme_id,md5:item.md5,result:item.result})},30000);
+      const response=await transferFetch(apiUrl(resultEndpoint(item.provider||item.result?.provider)),{method:'POST',headers:requestHeaders({'Content-Type':'application/json'}),body:JSON.stringify({theme_id:item.theme_id,md5:item.md5,result:item.result})},30000);
       const data=await response.json().catch(()=>({}));
       if(!response.ok||!data.ok||!data.item)throw new Error(data.error||`HTTP ${response.status}`);
       const record=[...state.themes,...state.fonts,...state.assets].find(row=>row.id===item.theme_id);
@@ -1489,11 +1513,12 @@ async function flushPan123PendingResults(){
   saveQueuedPan123Results(remaining);return items.length-remaining.length;
 }
 async function persistPan123BackupResult(record,md5,result){
-  const payload={theme_id:record.id,md5,result};let lastError;
+  const provider=String(result?.provider||backupProvider());
+  const payload={theme_id:record.id,md5,result,provider};let lastError;
   for(let attempt=0;attempt<3;attempt++){
     if(transferController?.signal.aborted)throw transferController.signal.reason;
     try{
-      const response=await transferFetch(apiUrl('/api/backup/123/result'),{method:'POST',headers:requestHeaders({'Content-Type':'application/json'}),body:JSON.stringify(payload)},30000);
+      const response=await transferFetch(apiUrl(resultEndpoint(provider)),{method:'POST',headers:requestHeaders({'Content-Type':'application/json'}),body:JSON.stringify(payload)},30000);
       const data=await response.json().catch(()=>({}));
       if(!response.ok||!data.ok||!data.item)throw new Error(data.error||`备份结果写回失败（HTTP ${response.status}）`);
       Object.assign(record,data.item);const current=state.themes.find(item=>item.id===record.id);if(current)Object.assign(current,data.item);updateCachedRecord(record);
@@ -1505,7 +1530,7 @@ async function persistPan123BackupResult(record,md5,result){
     }
   }
   queuePan123Result(payload);
-  throw new Pan123SyncPending(`123 已上传成功，备份状态将在下次同步时补写（${lastError?.message||'写回失败'}）`);
+  throw new Pan123SyncPending(`${provider==='baidu'?'百度网盘':'123'} 已上传成功，备份状态将在下次同步时补写（${lastError?.message||'写回失败'}）`);
 }
 // 备份批次共享的目录解析：同一 token + 目录只解析一次 FileId，避免逐主题重复列目录。
 // 123 的 /file/list/new 每页最多 100 条，旧实现只取第一页：备份了几百个原包后，
@@ -1666,7 +1691,71 @@ async function pan123DirectBackup(record,codec,config,inMemoryBytes,context){
   const reused={ok:true,provider:'123pan',key:folder?`${folder}/${fileName}`:fileName,fileId:String(stored.FileId),bytes:bytes.length,sha256,reused:true};
   await persistPan123BackupResult(record,md5,reused);return reused;
 }
+// 百度上传接口不支持跨域，字节必须经 Worker 中转。为避免 123 那种「本地字节
+// 丢了就误判失败」，这里同样先查百度目录：同路径同大小即幂等补记，不重传。
+async function backupOriginalToBaidu(record,codec,inMemoryBytes){
+  let md5=record.original_md5;
+  if(!md5&&inMemoryBytes?.length){
+    const hashed=await runCodecTask('hashes',{items:[{bytes:inMemoryBytes}],options:{concurrency:1}},async()=>({results:[{md5:await codec.md5Hex(inMemoryBytes)}]}));
+    md5=hashed.results[0].md5;record.original_md5=md5;updateCachedRecord(record);
+  }
+  if(!/^[a-f0-9]{32}$/i.test(String(md5||'')))throw new Error('缺少原包 MD5，请重新选择文件后备份到百度网盘');
+  md5=String(md5).toLowerCase();
+  const baseName=(String(record.source_name||redDownloadLabel(record)).replace(/\.red$/i,'').replace(/[\\/:*?"<>|]/g,'_').slice(0,180)||'theme');
+  let fileName=baseName+'.red';
+  const size=Number(record.original_size)||inMemoryBytes?.length||0;
+  let checked=null;
+  try{
+    const response=await transferFetch(apiUrl('/api/backup/baidu/check'),{method:'POST',headers:requestHeaders({'Content-Type':'application/json'}),body:JSON.stringify({name:fileName,size,md5})},30000);
+    const data=await response.json().catch(()=>({}));
+    if(!response.ok||!data.ok)throw new Error(data.error||`百度目录查询失败（HTTP ${response.status}）`);
+    checked=data;
+  }catch(error){
+    if(transferController?.signal.aborted)return {paused:true};
+    // 目录查不到不能当失败：只有完全没有字节来源时才需要报错。
+    if(!inMemoryBytes?.length&&!record.original_url)throw error;
+  }
+  const md5Matches=!checked?.item?.md5||String(checked.item.md5).toLowerCase()===md5;
+  if(checked?.exists&&checked?.matches&&md5Matches){
+    const existing={ok:true,provider:'baidu',key:checked.path,fileId:String(checked.item?.fs_id||''),bytes:Number(checked.item?.size)||size,sha256:record.original_sha256||'',reused:true,verified:true};
+    await persistPan123BackupResult(record,md5,existing);return existing;
+  }
+  // 同名但内容不同：换带 MD5 短码的名字，绝不覆盖网盘里已有的原包。
+  if(checked?.exists)fileName=`${baseName}-${md5.slice(0,8)}.red`;
+  let bytes=inMemoryBytes;
+  if(!bytes){
+    if(!record.original_url)throw new Error('百度网盘里没有该原包，且原包字节已释放、未存 R2，请重新选择文件后备份');
+    transferStage('从 R2 读取原包（历史记录重试）',record.name||record.id);
+    const raw=await transferFetch(assetUrl(record.original_url),{headers:requestHeaders()},180000);
+    if(!raw.ok)throw new Error(`无法读取 R2 原包（HTTP ${raw.status}）`);
+    bytes=new Uint8Array(await raw.arrayBuffer());
+  }
+  if(!bytes.length)throw new Error('原包为空');
+  const sha256=await codec.sha256Hex(bytes);
+  const chunkSize=4*1024*1024,parts=Math.max(1,Math.ceil(bytes.length/chunkSize));
+  const blocks=[];
+  for(let index=0;index<parts;index++)blocks.push(await codec.md5Hex(bytes.subarray(index*chunkSize,Math.min(bytes.length,(index+1)*chunkSize))));
+  transferStage('上传原包到百度网盘',record.name||record.id);
+  const response=await transferFetch(apiUrl('/api/backup/baidu/upload'),{
+    method:'POST',headers:requestHeaders({'Content-Type':'application/octet-stream','X-Baidu-Filename':encodeURIComponent(fileName),'X-Baidu-Size':String(bytes.length),'X-Baidu-MD5':md5,'X-Baidu-SHA256':sha256,'X-Baidu-Blocks':JSON.stringify(blocks),'X-Baidu-Folder':encodeURIComponent(baiduBackupFolder())}),body:bytes
+  },300000);
+  const result=await response.json().catch(()=>({}));
+  if(!response.ok||!result.ok)throw new Error(result.error||`百度上传失败（HTTP ${response.status}）`);
+  await persistPan123BackupResult(record,md5,result);
+  return result;
+}
 async function backupOriginalTo123(record,codec,inMemoryBytes,context){
+  if(backupProvider()==='baidu'){
+    if(!baiduBackupConnected())return {error:'请先连接百度网盘'};
+    try{return await backupOriginalToBaidu(record,codec,inMemoryBytes);}
+    catch(error){
+      if(transferController?.signal.aborted)return {paused:true};
+      if(error instanceof Pan123SyncPending)return {ok:true,syncPending:true,note:error.message};
+      error.stage ||= 'baidu-backup';
+      const failure=pan123Failure(error,'backup');record.original_baidu_error=failure;updateCachedRecord(record);
+      return {error:failure};
+    }
+  }
   const config=pan123BackupConfig();if(!config.token)return {error:'尚未连接 123 云盘'};
   try{
     const direct=await pan123DirectBackup(record,codec,config,inMemoryBytes,context||{});
@@ -1717,8 +1806,8 @@ async function runPan123Backups(records) {
   // 先把此前「123 已上传、状态没写回」的记录补记，避免重复上传和持续误报失败。
   let synced=0;try{synced=await flushPan123PendingResults();}catch{}
   const pending=records.filter(pendingPan123Backup);if(!pending.length){if(synced)renderThemes();return;}
-  const status=$('#pan123BackupStatus');operationMessage(status,'压缩版已入 R2，正在把原包直接备份到 123…');backupPhaseActive=true;const previous=suppressCloudJob;suppressCloudJob=true;
-  beginTransferProgress('压缩版已入 R2 · 原包直传 123',pending.length,pending.map(item=>item.name));$('#pauseTransfer').textContent='暂停 123 备份';
+  const status=$('#pan123BackupStatus'),providerLabel=backupProviderLabel();operationMessage(status,`压缩版已入 R2，正在把原包直接备份到 ${providerLabel}…`);backupPhaseActive=true;const previous=suppressCloudJob;suppressCloudJob=true;
+  beginTransferProgress(`压缩版已入 R2 · 原包直传 ${providerLabel}`,pending.length,pending.map(item=>item.name));$('#pauseTransfer').textContent=`暂停${providerLabel}备份`;
   let backed=0,issue='';
   try {
     const codec=await browserCodec();
@@ -1729,7 +1818,7 @@ async function runPan123Backups(records) {
     const width=Math.min(3,pending.length);
     const outcomes=await mapConcurrent(pending,width,async record=>{
       if(transferController.signal.aborted)return {paused:true};
-      transferStage('备份原包到 123',record.name||record.id);
+      transferStage(`备份原包到 ${providerLabel}`,record.name||record.id);
       const bytes=backupByteStash.get(record.id);
       let result;
       try{
@@ -1747,9 +1836,9 @@ async function runPan123Backups(records) {
       if(result?.error&&!issue)issue=result.error;
       else if(!result?.error)backed++;
     }
-    const message=issue?`压缩版已入 R2；本次 ${backed} 个原包已备份，${issue}。可稍后重试待备份，无需重新上传。`:paused?'压缩版已入 R2；123 备份已暂停，可稍后重试待备份。':`压缩版已入 R2；本次 ${backed} 个原包已备份到 123。`;
+    const message=issue?`压缩版已入 R2；本次 ${backed} 个原包已备份，${issue}。可稍后重试待备份，无需重新上传。`:paused?`压缩版已入 R2；${providerLabel}备份已暂停，可稍后重试待备份。`:`压缩版已入 R2；本次 ${backed} 个原包已备份到 ${providerLabel}。`;
     operationMessage(status,message,!!issue);finishTransferProgress(message,issue?1:0);
-  }catch(error){operationMessage(status,`压缩版已入 R2；123 备份未完成：${error.message}`,true);finishTransferProgress('压缩版已入 R2；123 备份稍后重试',1);}
+  }catch(error){operationMessage(status,`压缩版已入 R2；${providerLabel}备份未完成：${error.message}`,true);finishTransferProgress(`压缩版已入 R2；${providerLabel}备份稍后重试`,1);}
   finally{
     const retained=new Set(pending.filter(record=>backupByteStash.has(record.id)).map(record=>record.id));
     for(const id of [...backupByteStash.keys()])if(!retained.has(id))backupByteStash.delete(id);
@@ -1760,7 +1849,7 @@ async function retryPan123Backups(themes) {
   if(state.operation)return;await whenStorageReady();await ensureWriteAccess();
   let synced=0;try{synced=await flushPan123PendingResults();}catch{}
   if(synced)renderThemes();
-  if(!pan123BackupConfig().token){operationMessage($('#pan123BackupStatus'),'请先连接 123 云盘。未备份的原包仍保留在本地或历史 R2 副本。',true);return;}
+  if(!backupConnectionReady()){operationMessage($('#pan123BackupStatus'),`请先连接${backupProviderLabel()}。未备份的原包仍保留在本地或历史 R2 副本。`,true);return;}
   const targets=(Array.isArray(themes)?themes:state.themes).filter(pendingPan123Backup);
   if(!targets.length){operationMessage($('#pan123BackupStatus'),'所选主题没有待补备份的原包');return;}
   setView('import');setOperation('backup-123');
@@ -1770,22 +1859,21 @@ async function retryPan123Backups(themes) {
 async function retryOnePan123Backup(theme, button) {
   if(!theme||state.operation)return;
   await whenStorageReady();await ensureWriteAccess();
-  const config=pan123BackupConfig();
-  const status=$('#themeDialogStatus');
-  if(!config.token){operationMessage(status,'请先连接 123 云盘',true);return;}
+  const status=$('#themeDialogStatus'),providerLabel=backupProviderLabel();
+  if(!backupConnectionReady()){operationMessage(status,`请先连接${providerLabel}`,true);return;}
   button.disabled=true;const label=button.textContent;button.textContent='补记中…';
-  operationMessage(status,'正在查询 123 并补记备份…');
+  operationMessage(status,`正在查询 ${providerLabel} 并补记备份…`);
   setOperation('backup-123-one');
   try{
     const codec=await browserCodec();
-    const context={listFolder:pan123ListFolderFactory(config.token)};
+    const context={listFolder:pan123ListFolderFactory(pan123BackupConfig().token)};
     const result=await backupOriginalTo123(theme,codec,backupByteStash.get(theme.id),context);
     if(result?.paused)operationMessage(status,'已暂停，原包仍保留');
     else if(result?.error)operationMessage(status,`备份失败：${result.error}`,true);
     else{
       backupByteStash.delete(theme.id);
       openThemeDialog(theme.id);
-      operationMessage($('#themeDialogStatus'),'123 备份成功');
+      operationMessage($('#themeDialogStatus'),`${providerLabel}备份成功`);
     }
   }catch(error){operationMessage(status,`备份失败：${error.message}`,true);}
   finally{button.disabled=false;button.textContent=label;setOperation('');}
@@ -2029,24 +2117,24 @@ async function pastePan123Token() {
 async function refreshPan123BackupList({quiet = false} = {}) {
   const output = $("#pan123BackupStatus");
   const list = $("#pan123BackupList");
-  const config = pan123InputConfig();
-  if (!config.token) { if (!quiet) operationMessage(output, "请先填写并保存 123 云盘会话 Token，再查看备份清单。", true); return null; }
+  const isBaidu = backupProvider() === 'baidu', providerLabel = backupProviderLabel();
+  const config = isBaidu ? null : pan123InputConfig();
+  if (!isBaidu && !config.token) { if (!quiet) operationMessage(output, "请先填写并保存 123 云盘会话 Token，再查看备份清单。", true); return null; }
   if (!apiBase) { if (!quiet) operationMessage(output, "请先在「多设备访问」保存同步 API 地址与写入 Token。", true); return null; }
-  // 123's list API takes several seconds; a frozen label looks like a hang, so
-  // show elapsed seconds until the response lands.
+  // 网盘清单接口可能耗时数秒；冻结的标签看起来像卡住，显示已用秒数。
   let ticker = null;
   const stopTicker = () => { if (ticker) { clearInterval(ticker); ticker = null; } };
   if (!quiet) {
     const startedAt = Date.now();
-    operationMessage(output, "正在读取 123 云盘备份清单…");
+    operationMessage(output, `正在读取 ${providerLabel}备份清单…`);
     ticker = setInterval(() => {
       const seconds = Math.round((Date.now() - startedAt) / 1000);
-      operationMessage(output, `正在读取 123 云盘备份清单…（已用 ${seconds} 秒）`);
+      operationMessage(output, `正在读取 ${providerLabel}备份清单…（已用 ${seconds} 秒）`);
     }, 1000);
   }
   try {
-    const response = await fetch(apiUrl("/api/backup/123/list"), {
-      method: "POST", headers: requestHeaders({"X-Pan123-Token": config.token, "X-Pan123-Folder": encodeURIComponent(config.folder)}),
+    const response = await fetch(apiUrl(isBaidu ? "/api/backup/baidu/list" : "/api/backup/123/list"), {
+      method: "POST", headers: requestHeaders(isBaidu ? {"X-Baidu-Folder": encodeURIComponent(baiduBackupFolder())} : {"X-Pan123-Token": config.token, "X-Pan123-Folder": encodeURIComponent(config.folder)}),
     });
     const text = await response.text();
     let data = {}; try { data = text ? JSON.parse(text) : {}; } catch {}
@@ -2058,26 +2146,26 @@ async function refreshPan123BackupList({quiet = false} = {}) {
     const folders = items.filter(item => item.type === "folder");
     const redFiles = files.filter(item => /\.red$/i.test(item.name));
     const themes = state.themes || [];
-    const backed = themes.filter(theme => theme.original_123?.key);
-    const failed = themes.filter(theme => !theme.original_123?.key && theme.original_123_error);
-    const missing = themes.filter(theme => !theme.original_123?.key && !theme.original_123_error);
+    const backed = themes.filter(theme => theme.original_baidu?.key || theme.original_123?.key);
+    const failed = themes.filter(theme => !originalBackupKey(theme) && originalBackupError(theme));
+    const missing = themes.filter(theme => !originalBackupKey(theme) && !originalBackupError(theme));
     // quiet 是「登录 / 验证之后顺手刷新一下」，用户此刻只想知道有没有连上；
     // 把几十个文件名铺到面板里既答非所问，又把下面的按钮顶出视野。清单只在
     // 明确点「查看备份清单」时才渲染。
     if (quiet) return data;
     const parts = [
-      `<div class="backup-head">123 云盘 / ${escapeHtml(data.folder || "云盘根目录")}</div>`,
+      `<div class="backup-head">${escapeHtml(providerLabel)} / ${escapeHtml(isBaidu ? `/apps/${data.appName || ''}/` : '')}${escapeHtml(data.folder || "云盘根目录")}</div>`,
       `<div>${data.folderExists ? "目录已存在" : "目录尚未创建（首次备份时自动创建）"}：文件 ${data.fileCount} 个，其中 <code>.red</code> 原包 ${redFiles.length} 个，合计 ${formatBytes(data.totalBytes)}；${folders.length} 个子目录${data.truncated ? "（仅显示前 1000 项）" : ""}。</div>`,
-      `<div>共享库主题 ${themes.length} 个：已备份 ${backed.length} 个，备份失败 ${failed.length} 个，未备份 ${missing.length} 个。主题卡片也会显示「123 已备份 / 未备份」。</div>`,
+      `<div>共享库主题 ${themes.length} 个：已备份 ${backed.length} 个，备份失败 ${failed.length} 个，未备份 ${missing.length} 个。主题卡片也会显示「${escapeHtml(providerLabel)}已备份 / 未备份」。</div>`,
     ];
     if (items.length) {
       parts.push(`<ul>${items.slice(0, 40).map(item => `<li><span>${item.type === "folder" ? "目录 · " : ""}${escapeHtml(item.name)}</span><span>${item.type === "folder" ? "文件夹" : formatBytes(item.bytes)}</span></li>`).join("")}</ul>`);
       if (items.length > 40) parts.push(`<div>仅列出前 40 项，共 ${items.length} 项。</div>`);
     } else {
-      parts.push(`<div>目录里还没有文件。备份只发生在「导入 .red → 确认并压缩保存」这一步，字体、SVG/HTML 和预览图不备份到 123。</div>`);
+      parts.push(`<div>目录里还没有文件。备份只发生在「导入 .red → 确认并压缩保存」这一步，字体、SVG/HTML 和预览图不备份到${escapeHtml(providerLabel)}。</div>`);
     }
     if (missing.length) parts.push(`<div>未备份的主题：${escapeHtml(missing.slice(0, 8).map(theme => theme.name || theme.id).join("、"))}${missing.length > 8 ? ` 等 ${missing.length} 个` : ""}。</div>`);
-    if (failed.length) parts.push(`<div class="inline-error">备份失败：${escapeHtml(failed.slice(0, 5).map(theme => `${theme.name || theme.id}（${theme.original_123_error}）`).join("；"))}</div>`);
+    if (failed.length) parts.push(`<div class="inline-error">备份失败：${escapeHtml(failed.slice(0, 5).map(theme => `${theme.name || theme.id}（${originalBackupError(theme)}）`).join("；"))}</div>`);
     list.innerHTML = parts.join("");
     if (!quiet) operationMessage(output, `备份清单已更新：${redFiles.length} 个 .red 原包，库内 ${backed.length} / ${themes.length} 个主题已备份。只读检查，未写入文件。`);
     return data;
@@ -4375,7 +4463,9 @@ function openThemeDialog(id) {
   const preview = preferredPreview(theme.preview_light_url, theme.preview_dark_url);
   const roles = [...new Set((theme.resource_summary || []).map(item => item.role).filter(Boolean))];
   const themeFile = theme.compressed_url || theme.library_url;
-  const backup = theme.original_123?.key ? '123 已备份' : theme.original_123_error ? '123 备份失败' : '123 未备份';
+  const savedBy = theme.original_baidu?.key ? 'baidu' : theme.original_123?.key ? '123pan' : '';
+  const backupError = originalBackupError(theme);
+  const backup = savedBy ? `${savedBy === 'baidu' ? '百度网盘' : '123'} 已备份` : backupError ? `${backupProviderLabel()}备份失败` : `${backupProviderLabel()}未备份`;
   const tags = [...new Set([...themeCategoryList(theme), ...(theme.tags || [])])];
   const compressed = Number(theme.compressed_size || theme.bytes) || 0;
   const original = Number(theme.original_size) || 0;
@@ -4386,7 +4476,7 @@ function openThemeDialog(id) {
   $('#themeDialogSub').textContent = author;
   $('#themeDialogBody').innerHTML = `<div class="theme-dialog-preview">${previewImage(preview.url, `${title} · ${previewKind(theme.preview_details)}`, '', theme.preview_details)}${preview.url ? '<p class="preview-hint">点击图片放大</p>' : ''}</div>
     <div class="theme-dialog-details">
-      <div class="theme-detail-status"><span class="badge ${savedToCloud(theme) ? 'is-good' : ''}">${escapeHtml(syncLabel(theme))}</span><span class="badge${theme.original_123?.key ? ' is-good' : theme.original_123_error ? ' is-bad' : ''}"${theme.original_123_error ? ` title="${escapeHtml(theme.original_123_error)}"` : ''}>${backup}</span></div>${theme.original_123_error ? `<div class="backup-retry-note" role="alert"><p>${escapeHtml(theme.original_123_error)}</p><div class="backup-retry-actions"><button class="secondary-button" type="button" data-retry-123="${escapeHtml(String(theme.id))}">${/同名|是否继续|duplicate/i.test(String(theme.original_123_error)) ? '继续补记' : '重试备份'}</button><button class="text-button" type="button" data-retry-all-123>批量补全部失败</button></div></div>` : ''}
+      <div class="theme-detail-status"><span class="badge ${savedToCloud(theme) ? 'is-good' : ''}">${escapeHtml(syncLabel(theme))}</span><span class="badge${savedBy ? ' is-good' : backupError ? ' is-bad' : ''}"${backupError ? ` title="${escapeHtml(backupError)}"` : ''}>${backup}</span></div>${backupError ? `<div class="backup-retry-note" role="alert"><p>${escapeHtml(backupError)}</p><div class="backup-retry-actions"><button class="secondary-button" type="button" data-retry-123="${escapeHtml(String(theme.id))}">${/同名|是否继续|duplicate/i.test(backupError) ? '继续补记' : '重试备份'}</button><button class="text-button" type="button" data-retry-all-123>批量补全部失败</button></div></div>` : ''}
       <div class="theme-size-summary">${original && compressed && original !== compressed ? `<span>${formatBytes(original)}</span><span aria-label="压缩为">→</span>` : ''}<strong>${compressed || original ? formatBytes(compressed || original) : '体积未记录'}</strong>${reduction ? `<span class="theme-size-saving">${reduction}</span>` : ''}</div>
       ${tags.length ? `<div class="theme-detail-tags">${tags.slice(0, 5).map(tag => `<span class="category-chip">${escapeHtml(tag)}</span>`).join('')}${tags.length > 5 ? `<span class="field-help">另 ${tags.length - 5} 项</span>` : ''}</div>` : ''}
       <div class="theme-dialog-actions">
@@ -4710,7 +4800,7 @@ async function commitSelection() {
     if(deferredPan123.length && !transferController?.signal.aborted)await runPan123Backups(deferredPan123);
     // 延后的 123 备份此时已有结果：只有真正备份成功（或复用的旧记录）才清恢复副本。
     if(!transferController?.signal.aborted)for(const entry of deferredBackupCleanup){
-      if(entry.reused||entry.record?.original_123?.key)deferredCleanup.push(entry.file);
+      if(entry.reused||originalBackupKey(entry.record))deferredCleanup.push(entry.file);
     }
     deferredBackupCleanup.length=0;
     const remaining = state.pending.length + state.review.length+importIssues.size;
@@ -5480,12 +5570,23 @@ function setBackup123Enabled(enabled) {
   if(!enabled)stopPan123Qr();
   $('#backupTo123').checked=enabled;refreshSettingsControls();
 }
+function setBackupBaiduEnabled(enabled) {
+  try{localStorage.setItem(BACKUP_PROVIDER_KEY,enabled?'baidu':'123pan');}catch{}
+  $('#backupTo123').checked=enabled;refreshSettingsControls();
+}
 function refreshSettingsControls() {
   const browser=state.storage?.mode==='browser-local',config=pan123BackupConfig();
   const enabled=browser?$('#backupTo123').checked:state.storage?.archive?.provider==='123pan';
   $('#settingsBackup123Enabled').checked=enabled;$('#settingsBackup123Enabled').disabled=Boolean(state.operation);
   $('#settings123ToggleRow').hidden=!browser;$('#pan123BackupControls').hidden=!enabled;
   $('#pan123SettingsSummary').textContent=!enabled?'已关闭':config.token?'已保存登录 · '+config.folder:'尚未连接，请先登录';
+  const baiduEnabled=backupProvider()==='baidu';
+  if($('#settingsBackupBaiduEnabled')){
+    $('#settingsBackupBaiduEnabled').checked=baiduEnabled;$('#settingsBackupBaiduEnabled').disabled=Boolean(state.operation);
+    $('#settingsBaiduToggleRow').hidden=!browser;$('#baiduBackupControls').hidden=!baiduEnabled;
+    $('#baiduSettingsSummary').textContent=!baiduEnabled?'已切换到 123 云盘':baiduBackupConnected()?'已连接百度网盘':'未连接，请先完成授权';
+    $('#baiduBackupFolder').value=baiduBackupFolder();
+  }
   $('#pan123BrowserLoginMethods').hidden=!browser;$('#pan123LocalLoginMethods').hidden=browser;
   $('#pan123PasswordDetails').hidden=browser;$('#pan123SessionDetails').hidden=browser;$('#pan123ProbeBlock').hidden=browser;
   $('#localStorageSettings').hidden=browser;$('#syncStorage').hidden=browser;
@@ -5824,10 +5925,10 @@ async function commitThemes(ids = [...selections.review]) {
             auto_categories: item.info.auto_categories || (item.info.auto_category ? [item.info.auto_category] : []),
             compressed_url: compressedPath, library_url: compressedPath, preview_light_url: previewPath, preview_dark_url: "", preview_details: previewDetails,
             saved_to_cloud: true, cloud: "cloudflare_r2", sync_status: { library: "synced" }, sync_error: "", original_url: originalPath,
-            original_storage: backupOriginals?'123pan':'r2',
-            original_md5:checksums?.results?.[0]?.md5||"",original_123:null,original_123_error:""
+            original_storage: backupOriginals?backupProvider():'r2',
+            original_md5:checksums?.results?.[0]?.md5||"",original_123:null,original_123_error:"",original_baidu:null,original_baidu_error:""
           }, codec);
-          // 原包不会写 R2：把入库时已在内存的原包字节暂存，紧随其后的 123 备份直接复用。
+          // 原包不会写 R2：把入库时已在内存的原包字节暂存，紧随其后的网盘备份直接复用。
           if(backupOriginals && raw?.byteLength) backupByteStash.set(record.id, raw);
           // 备份成功前不清除本地恢复副本，避免 123 失败时原包无处可取。
           if(!backupOriginals && item.file)await completeLocalFiles([item.file]);
@@ -5866,7 +5967,7 @@ async function commitThemes(ids = [...selections.review]) {
       }else{
         if(backups.length&&!transferController?.signal.aborted)await runPan123Backups(backups);
         // 启用 123 时只有备份成功的主题才清恢复副本；失败/暂停保留原包。
-        const cleanupFiles=[...readyNow,...backupEntries.filter(entry=>entry.record.original_123?.key).map(entry=>entry.file)];
+        const cleanupFiles=[...readyNow,...backupEntries.filter(entry=>originalBackupKey(entry.record)).map(entry=>entry.file)];
         if(cleanupFiles.length)await completeLocalFiles(cleanupFiles);
         if(!transferController?.signal.aborted&&cleanupFiles.length)offerLocalCleanup(cleanupFiles, `本次 ${cleanupFiles.length} 个主题已处理完成，可以删掉本地原包释放空间。`).catch(error => toast(`本地文件清理失败：${error.message || error}`));
       }
@@ -7421,7 +7522,7 @@ $("#unifiedInput").addEventListener("change", async event => { await importUnifi
 $("#chooseUnifiedFiles").addEventListener("click", () => { if (!state.operation) pickFilesWithAccess("unifiedInput", importUnifiedFiles); });
 $("#chooseUnifiedFolder").addEventListener("click", () => { if (!state.operation) pickFolderWithAccess("unifiedFolderInput", importUnifiedFiles); });
 $("#unifiedFolderInput").addEventListener("change", async event => { await importUnifiedFiles(event.target.files); event.target.value = ""; });
-$('#backupTo123').checked=localStorage.getItem('reeden-backup-123-enabled')==='on'||(localStorage.getItem('reeden-backup-123-enabled')===null&&!!pan123BackupConfig().token);
+$('#backupTo123').checked=localStorage.getItem('reeden-backup-123-enabled')!=='off';
 $('#backupTo123').addEventListener('change',event=>setBackup123Enabled(event.target.checked));
 $('#retryPan123Backups').addEventListener('click',()=>retryPan123Backups().catch(error=>operationMessage($('#pan123BackupStatus'),error.message,true)));
 $('#bulkBackup123Theme')?.addEventListener('click',()=>{
@@ -7790,6 +7891,56 @@ $("#clearPan123Backup").addEventListener("click", () => {
   $("#pan123BackupToken").value = "";
   setBackup123Enabled(false);toast('已断开 123 云盘');operationMessage($("#pan123BackupStatus"), "已断开 123 云盘。");
 });
+async function baiduApi(path, options={}) {
+  const response=await transferFetch(apiUrl(path),{...options,headers:requestHeaders({'Content-Type':'application/json',...(options.headers||{})})},30000);
+  const data=await response.json().catch(()=>({}));
+  if(!response.ok||!data.ok)throw new Error(data.error||`HTTP ${response.status}`);
+  return data;
+}
+async function refreshBaiduStatus(quiet=false){
+  const output=$('#baiduBackupStatus');
+  try{
+    const data=await baiduApi('/api/backup/baidu/status');
+    try{localStorage.setItem(BAIDU_CONNECTED_KEY,data.connected?'on':'off');}catch{}
+    refreshSettingsControls();
+    if(!quiet)operationMessage(output,data.connected?`已连接百度网盘${data.name?` · ${data.name}`:''}，授权有效期至 ${new Date(data.expires_at).toLocaleDateString()}`:'尚未连接百度网盘，请先打开授权页面并回填授权码');
+    return data;
+  }catch(error){if(!quiet)operationMessage(output,error.message,true);return null;}
+}
+async function openBaiduAuthorize(){
+  const output=$('#baiduBackupStatus');
+  try{
+    const data=await baiduApi('/api/backup/baidu/authorize');
+    window.open(data.url,'_blank','noopener,noreferrer');
+    operationMessage(output,'已打开百度授权页面。登录并同意后，把页面显示的授权码粘贴到下方输入框。');
+  }catch(error){operationMessage(output,error.message,true);}
+}
+async function connectBaiduBackup(){
+  const output=$('#baiduBackupStatus'),code=$('#baiduAuthCode').value.trim();
+  if(!code){operationMessage(output,'请先完成百度授权，并粘贴页面显示的授权码',true);return;}
+  try{
+    const data=await baiduApi('/api/backup/baidu/token',{method:'POST',body:JSON.stringify({code})});
+    try{localStorage.setItem(BAIDU_CONNECTED_KEY,'on');localStorage.setItem(BACKUP_PROVIDER_KEY,'baidu');}catch{}
+    $('#baiduAuthCode').value='';refreshSettingsControls();
+    operationMessage(output,`百度网盘已连接${data.name?` · ${data.name}`:''}，原包备份已切换为百度。`);toast('百度网盘已连接');
+  }catch(error){operationMessage(output,`连接失败：${error.message}`,true);}
+}
+async function disconnectBaiduBackup(){
+  const output=$('#baiduBackupStatus');
+  try{await baiduApi('/api/backup/baidu/disconnect',{method:'POST'});}catch(error){operationMessage(output,error.message,true);return;}
+  try{localStorage.setItem(BAIDU_CONNECTED_KEY,'off');}catch{}
+  refreshSettingsControls();operationMessage(output,'已断开百度网盘。库里已备份的记录不会被删除。');
+}
+$('#settingsBackupBaiduEnabled').addEventListener('change',event=>setBackupBaiduEnabled(event.target.checked));
+$('#baiduBackupFolder').addEventListener('change',()=>{
+  try{localStorage.setItem(BAIDU_FOLDER_STORAGE_KEY,$('#baiduBackupFolder').value.trim()||'Red-Garden-Backup');}catch{}
+  operationMessage($('#baiduBackupStatus'),'备份目录已保存。');
+});
+$('#baiduOpenAuthorize').addEventListener('click',()=>{openBaiduAuthorize().catch(error=>operationMessage($('#baiduBackupStatus'),error.message,true));});
+$('#baiduCheckStatus').addEventListener('click',()=>{refreshBaiduStatus().catch(error=>operationMessage($('#baiduBackupStatus'),error.message,true));});
+$('#baiduConnect').addEventListener('click',()=>{connectBaiduBackup().catch(error=>operationMessage($('#baiduBackupStatus'),error.message,true));});
+$('#baiduDisconnect').addEventListener('click',()=>{disconnectBaiduBackup().catch(error=>operationMessage($('#baiduBackupStatus'),error.message,true));});
+if(apiBase)refreshBaiduStatus(true).catch(()=>{});
 $("#testStorage").addEventListener("click", event => testStorage("library", event.currentTarget));
 $("#testArchive").addEventListener("click", event => testStorage("archive", event.currentTarget));
 $("#pullStorage").addEventListener("click", event => cloudOperation("pull", event.currentTarget));

@@ -43,7 +43,7 @@ export default function Shell() {
             <div className="drop-zone unified-drop-zone" id="unifiedDropZone" tabIndex="0" role="button" aria-label="拖入主题、字体或 SVG、HTML 文件">
               <span className="drop-icon">↓</span><strong id="unifiedDropTitle">把 ZIP、主题、字体或收藏文件拖到这里</strong><span>自动按后缀识别并分流</span><small>.zip · .red · .ttf · .otf · .woff · .woff2 · .svg · .html</small>
             </div>
-            <div className="ingest-actions unified-actions"><button className="primary-button" id="chooseUnifiedFiles" type="button">选择文件</button><button className="secondary-button" id="chooseUnifiedFolder" type="button">选择文件夹</button><label className="check-label queue-later-label"><input id="queueForLater" type="checkbox" /><span>后台暂存：先上传原文件到共享库，之后在任意设备打开可继续压缩入库</span></label><label className="check-label queue-later-label"><input id="localCleanupEnabled" type="checkbox" /><span>清理本地文件：选择文件夹时申请写入权限，上传成功后再问你要不要删掉本地副本</span></label><label className="check-label queue-later-label"><input id="backupTo123" type="checkbox" /><span>同时备份到 123（可选，需先连接）</span></label></div>
+            <div className="ingest-actions unified-actions"><button className="primary-button" id="chooseUnifiedFiles" type="button">选择文件</button><button className="secondary-button" id="chooseUnifiedFolder" type="button">选择文件夹</button><label className="check-label queue-later-label"><input id="queueForLater" type="checkbox" /><span>后台暂存：先上传原文件到共享库，之后在任意设备打开可继续压缩入库</span></label><label className="check-label queue-later-label"><input id="localCleanupEnabled" type="checkbox" /><span>清理本地文件：选择文件夹时申请写入权限，上传成功后再问你要不要删掉本地副本</span></label><label className="check-label queue-later-label"><input id="backupTo123" type="checkbox" /><span>同时备份原包到网盘（百度，可选；需先连接）</span></label></div>
             <p className="field-help cleanup-hint" id="localCleanupHint"></p>
             <input id="unifiedInput" type="file" accept=".zip,.red,.ttf,.otf,.woff,.woff2,.svg,.html,.htm,.txt" multiple hidden /><input id="unifiedFolderInput" type="file" accept=".zip,.red,.ttf,.otf,.woff,.woff2,.svg,.html,.htm,.txt" webkitdirectory="" multiple hidden />
             <p className="operation-status" id="archiveImportStatus" role="status" hidden></p>
@@ -193,6 +193,20 @@ export default function Shell() {
                 <p className="operation-status" id="deviceTransferStatus" role="status"></p>
               </form>
             </details>
+            <section className="settings-section" id="baiduSettings">
+              <div className="settings-section-heading" id="baiduLabel"><h2>百度网盘备份</h2><p>推荐：原始 RED 异地备份，走服务端中转（百度上传接口不支持跨域）。</p><span id="baiduCredentialState" hidden></span></div>
+              <div className="settings-content" id="baiduPanel">
+                <label className="settings-switch" id="settingsBaiduToggleRow"><span><strong>使用百度网盘备份原包</strong><small id="baiduSettingsSummary">未连接</small></span><input id="settingsBackupBaiduEnabled" type="checkbox" role="switch" /></label>
+                <div className="settings-fields" id="baiduBackupControls">
+                  <label>备份目录<Input id="baiduBackupFolder" spellCheck="false" defaultValue="Red-Garden-Backup" /></label>
+                  <p className="field-help">实际位置为 /apps/应用名/备份目录/，这是百度开放平台规定的固定路径。</p>
+                  <div className="form-actions"><Button id="baiduOpenAuthorize" variant="outline">打开授权页面</Button><Button id="baiduCheckStatus" variant="outline">检查连接</Button><Button id="baiduDisconnect" variant="ghost">断开</Button></div>
+                  <label>授权码<Input id="baiduAuthCode" spellCheck="false" autoComplete="off" placeholder="授权页面显示的 code，粘贴到这里" /></label>
+                  <div className="form-actions"><Button id="baiduConnect" variant="outline">连接百度网盘</Button></div>
+                  <p className="operation-status" id="baiduBackupStatus" role="status"></p>
+                </div>
+              </div>
+            </section>
             <section className="settings-section" id="pan123Settings">
               <div className="settings-section-heading" id="pan123Label"><h2>123 云盘备份</h2><p>可选：额外备份原始 RED。</p><span id="pan123CredentialState" hidden></span></div>
               <div className="settings-content" id="pan123Panel">
