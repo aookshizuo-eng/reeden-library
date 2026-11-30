@@ -1454,6 +1454,7 @@ async function listPan123Backups(request, env, fetchImpl = fetch) {
 // 百度官方明确不支持上传接口跨域，字节必须经 Worker 中转；123 那套浏览器直连
 // 不能复用。AppKey/SecretKey/应用名只从 Worker secret 读取，绝不写进仓库。
 const BAIDU_OAUTH_KEY = "system/baidu-backup-oauth.json";
+const BAIDU_APP_DIR_KEY = "system/baidu-backup-app.json";
 const BAIDU_FILE_API = "https://pan.baidu.com/rest/2.0/xpan/file";
 const BAIDU_UPLOAD_API = "https://d.pcs.baidu.com/rest/2.0/pcs/superfile2";
 const BAIDU_TOKEN_API = "https://openapi.baidu.com/oauth/2.0/token";
@@ -1463,9 +1464,11 @@ function baiduConfig(env) {
   const appKey = String(env.BAIDU_APP_KEY || "").trim();
   const secretKey = String(env.BAIDU_SECRET_KEY || "").trim();
   const appName = String(env.BAIDU_APP_NAME || "").trim();
-  return {appKey, secretKey, appName, configured: Boolean(appKey && secretKey && appName)};
+  // 应用名不再是必填项：没配时用授权后的令牌列 /apps 自动认领目录，
+  // 少一个必须去控制台抄的字段，也避免抄错大小写导致 403。
+  return {appKey, secretKey, appName, configured: Boolean(appKey && secretKey)};
 }
-function baiduNeedConfig() { throw problem(503, "百度网盘尚未配置：请在 Worker 设置 BAIDU_APP_KEY / BAIDU_SECRET_KEY / BAIDU_APP_NAME"); }
+function baiduNeedConfig() { throw problem(503, "百度网盘尚未配置：请在 Worker 设置 BAIDU_APP_KEY / BAIDU_SECRET_KEY"); }
 async function baiduReadToken(env) {
   const object = await env.ASSETS.get(BAIDU_OAUTH_KEY);
   return object ? JSON.parse(await object.text()) : null;
@@ -1504,12 +1507,44 @@ function baiduBackupFolder(request) {
   const raw = request.headers.get("X-Baidu-Folder");
   return (raw === null ? "Red-Garden-Backup" : headerText(raw).trim()).replace(/^\/+|\/+$/g, "").slice(0, 120) || "Red-Garden-Backup";
 }
-function baiduRemoteDir(env, request) {
+// 第三方应用只能写 /apps/<应用名>/。应用名没配成变量时，用令牌列一次 /apps
+// 自动认领；结果缓存在 R2，后续请求不再重复列目录。
+async function baiduResolveAppName(env, accessToken, fetchImpl) {
+  const config = baiduConfig(env);
+  if (config.appName) return config.appName;
+  const cached = await env.ASSETS.get(BAIDU_APP_DIR_KEY);
+  if (cached) {
+    try { const saved = JSON.parse(await cached.text()); if (saved?.appName) return String(saved.appName); } catch {}
+  }
+  const data = await baiduListPage("/apps", 0, accessToken, fetchImpl);
+  const dirs = (await baiduPageItems(data)).filter(item => item && Number(item.isdir) === 1);
+  const names = dirs.map(item => String(item.server_filename || String(item.path || "").split("/").pop() || "").trim()).filter(Boolean);
+  if (!names.length) throw problem(502, "百度网盘 /apps 下没有应用目录：请先在 openapi.baidu.com 创建应用并完成一次授权，或在 Worker 变量 BAIDU_APP_NAME 指定应用名");
+  if (names.length > 1) throw problem(409, `百度网盘下有多个应用目录（${names.join("、")}），请在 Worker 变量 BAIDU_APP_NAME 指定要用的那个`);
+  const appName = names[0];
+  await env.ASSETS.put(BAIDU_APP_DIR_KEY, JSON.stringify({appName, resolved_at: new Date().toISOString()}), {httpMetadata: {contentType: "application/json"}});
+  return appName;
+}
+async function baiduRemoteDir(env, request, accessToken, fetchImpl) {
   const config = baiduConfig(env); if (!config.configured) baiduNeedConfig();
-  if (/[\/\\]/.test(config.appName)) throw problem(500, "BAIDU_APP_NAME 不能包含斜杠");
+  const appName = await baiduResolveAppName(env, accessToken, fetchImpl);
+  if (/[\/\\]/.test(appName)) throw problem(500, "BAIDU_APP_NAME 不能包含斜杠");
   const folder = baiduBackupFolder(request);
   if (/[\/\\]/.test(folder)) throw problem(400, "备份目录不能包含斜杠");
-  return `/apps/${config.appName}/${folder}`;
+  return `/apps/${appName}/${folder}`;
+}
+// 备份子目录不会自动存在。同一 isolate 里同一目录只创建一次，避免每传一个
+// 原包都多打一次创建请求；目录已存在时百度会报错，用一次 list 证明它可读即可。
+const baiduReadyDirs = new Set();
+async function baiduEnsureDir(dir, accessToken, fetchImpl) {
+  if (baiduReadyDirs.has(dir)) return;
+  try {
+    await baiduResponseJson(await baiduFetch(BAIDU_FILE_API, {method: "POST", headers: {"User-Agent": "pan.baidu.com", "Content-Type": "application/x-www-form-urlencoded"},
+      body: baiduForm({method: "create", access_token: accessToken, path: dir, isdir: "1", size: "0", block_list: "[]", rtype: "1"})}, fetchImpl), "百度创建备份目录");
+  } catch (error) {
+    await baiduListPage(dir, 0, accessToken, fetchImpl);
+  }
+  baiduReadyDirs.add(dir);
 }
 // 百度目录接口每页最多 1000 条；库里有两千多个原包，只查第一页会在恢复时
 // 漏判已上传文件并重复上传。这里按 start 游标翻页，命中即停。
@@ -1597,7 +1632,9 @@ async function baiduRoutes(request, env, url, fetchImpl) {
   if (path === "/api/backup/baidu/list" && method === "POST") {
     const denied = baiduWriteRoute(request, env, "百度备份清单"); if (denied) return denied;
     const config = baiduConfig(env); if (!config.configured) baiduNeedConfig();
-    const dir = baiduRemoteDir(env, request), accessToken = await baiduAccessToken(env, fetchImpl);
+    const accessToken = await baiduAccessToken(env, fetchImpl);
+    const dir = await baiduRemoteDir(env, request, accessToken, fetchImpl);
+    await baiduEnsureDir(dir, accessToken, fetchImpl);
     const raw = [];
     let start = 0, truncated = false;
     for (let page = 0; page < 10; page++) {
@@ -1623,7 +1660,9 @@ async function baiduRoutes(request, env, url, fetchImpl) {
     let payload; try { payload = await request.json(); } catch { throw problem(400, "查询请求不是有效 JSON"); }
     const name = String(payload?.name || "").trim();
     if (!name || /[\/\\]/.test(name)) return json({error: "文件名无效"}, 400, request, env);
-    const dir = baiduRemoteDir(env, request), accessToken = await baiduAccessToken(env, fetchImpl);
+    const accessToken = await baiduAccessToken(env, fetchImpl);
+    const dir = await baiduRemoteDir(env, request, accessToken, fetchImpl);
+    await baiduEnsureDir(dir, accessToken, fetchImpl);
     const found = await baiduFindFile(dir, name, accessToken, fetchImpl);
     const expected = Number(payload?.size) || 0;
     return json({ok: true, path: `${dir}/${name}`, exists: Boolean(found),
@@ -1646,14 +1685,16 @@ async function baiduRoutes(request, env, url, fetchImpl) {
     const expectedParts = Math.max(1, Math.ceil(size / BAIDU_BLOCK_SIZE));
     const validBlocks = Array.isArray(blocks) && blocks.length === expectedParts && blocks.every(item => /^[a-f0-9]{32}$/.test(String(item)));
     if (!validBlocks) return json({error: `分片校验值数量应为 ${expectedParts}`}, 400, request, env);
-    const dir = baiduRemoteDir(env, request), remotePath = `${dir}/${name}`;
-    let accessToken = await baiduAccessToken(env, fetchImpl);
+    const accessToken0 = await baiduAccessToken(env, fetchImpl);
+    const dir = await baiduRemoteDir(env, request, accessToken0, fetchImpl), remotePath = `${dir}/${name}`;
+    let accessToken = accessToken0;
+    await baiduEnsureDir(dir, accessToken, fetchImpl);
     const found = await baiduFindFile(dir, name, accessToken, fetchImpl);
     if (found && Number(found.size) === size) {
       return json({ok: true, provider: "baidu", key: remotePath, path: remotePath, fs_id: String(found.fs_id || ""), bytes: size, sha256, reused: true, verified: true}, 200, request, env);
     }
     const precreateFields = {method: "precreate", access_token: accessToken, path: remotePath, size: String(size), isdir: "0",
-      block_list: JSON.stringify(blocks), rtype: "3", autoinit: "1", content_md5: md5, local_ctime: Math.floor(Date.now() / 1000), local_mtime: Math.floor(Date.now() / 1000)};
+      block_list: JSON.stringify(blocks), rtype: "2", autoinit: "1", content_md5: md5, local_ctime: Math.floor(Date.now() / 1000), local_mtime: Math.floor(Date.now() / 1000)};
     let precreate;
     try {
       precreate = await baiduResponseJson(await baiduFetch(BAIDU_FILE_API, {method: "POST", headers: {"User-Agent": "pan.baidu.com", "Content-Type": "application/x-www-form-urlencoded"}, body: baiduForm(precreateFields)}, fetchImpl), "百度预上传");
@@ -1677,7 +1718,7 @@ async function baiduRoutes(request, env, url, fetchImpl) {
       }
     }
     const createFields = {method: "create", access_token: accessToken, path: remotePath, size: String(size), isdir: "0",
-      block_list: JSON.stringify(uploadedMd5), uploadid, rtype: "3", local_ctime: Math.floor(Date.now() / 1000), local_mtime: Math.floor(Date.now() / 1000), mode: "3"};
+      block_list: JSON.stringify(uploadedMd5), uploadid, rtype: "2", local_ctime: Math.floor(Date.now() / 1000), local_mtime: Math.floor(Date.now() / 1000), mode: "3"};
     const created = await baiduResponseJson(await baiduFetch(BAIDU_FILE_API, {method: "POST", headers: {"User-Agent": "pan.baidu.com", "Content-Type": "application/x-www-form-urlencoded"}, body: baiduForm(createFields)}, fetchImpl), "百度创建文件");
     return json({ok: true, provider: "baidu", key: String(created.path || remotePath), path: String(created.path || remotePath), fs_id: String(created.fs_id || ""), bytes: size, sha256, reused: false, verified: Boolean(created.fs_id)}, 200, request, env);
   }
@@ -1868,7 +1909,7 @@ async function routeRequest(request, env, fetchImpl = fetch) {
   if (url.pathname === "/api/session" && request.method === "GET") {
     if (!originAllowed(request, env)) return json({error: "Origin 不在允许列表中"}, 403, request, env);
     const canWrite = checkWriteToken(request, env);
-    return json({ok: canWrite, canWrite, privateLibrary:privateLibrary(env), requiresToken: Boolean(env.SYNC_WRITE_TOKEN), ...(canWrite?await readTicket(env):{})}, canWrite ? 200 : 401, request, env);
+    return json({ok: canWrite, canWrite, privateLibrary:privateLibrary(env), requiresToken: Boolean(env.SYNC_WRITE_TOKEN), backupProviders:{baidu:baiduConfig(env).configured}, ...(canWrite?await readTicket(env):{})}, canWrite ? 200 : 401, request, env);
   }
   if (['GET','HEAD'].includes(request.method) && url.pathname.startsWith('/api/') && !await mayRead(request,env)) return json({error:'私有资源库，请先在存储设置导入配置或填写访问口令'},401,request,env,{'WWW-Authenticate':'Bearer'});
   if(url.pathname==='/api/maintenance' && request.method==='POST'){if(!originAllowed(request,env,{write:true}))throw problem(403,'Origin 不在允许列表中');return maintenance(request,env);}

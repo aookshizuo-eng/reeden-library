@@ -30,7 +30,10 @@ async function mockFetch(url, options = {}) {
   if (u.pathname.includes('/xpan/file')) {
     const method = u.searchParams.get('method') || body.method;
     if (method === 'list') {
-      calls.push({kind: 'list'});
+      const dir = u.searchParams.get('dir') || body.dir || '';
+      calls.push({kind: 'list', dir});
+      // 自动认领应用目录时会先列 /apps；这里模拟账号下只有一个应用。
+      if (dir === '/apps') return new Response(JSON.stringify({errno: 0, list: [{path: '/apps/RedGarden', server_filename: 'RedGarden', isdir: 1}], has_more: 0}), {status: 200});
       return new Response(JSON.stringify({errno: 0, list: remoteFile ? [remoteFile] : [], has_more: 0}), {status: 200});
     }
     if (method === 'precreate') {
@@ -38,6 +41,10 @@ async function mockFetch(url, options = {}) {
       return new Response(JSON.stringify({errno: 0, uploadid: 'upload-id-1', return_type: 0, block_list: [0, 0]}), {status: 200});
     }
     if (method === 'create') {
+      if (body.isdir === '1') {
+        calls.push({kind: 'mkdir', path: body.path});
+        return new Response(JSON.stringify({errno: 0, fs_id: 'dir-1'}), {status: 200});
+      }
       calls.push({kind: 'create', blocks: JSON.parse(body.block_list), rtype: body.rtype, uploadid: body.uploadid});
       remoteFile = {path: body.path, server_filename: String(body.path).split('/').pop(), isdir: 0, size: Number(body.size), fs_id: 'fs-123', md5: 'whole-md5'};
       return new Response(JSON.stringify({errno: 0, fs_id: 'fs-123', path: body.path, size: Number(body.size)}), {status: 200});
@@ -51,9 +58,9 @@ async function mockFetch(url, options = {}) {
   throw new Error(`未预期的外部请求：${url}`);
 }
 
-async function call(path, {method = 'GET', body, headers = {}} = {}) {
+async function call(path, {method = 'GET', body, headers = {}, runtime = env} = {}) {
   const request = new Request(origin + path, {method, headers: {Origin: origin, Authorization: 'Bearer test-token', ...headers}, body});
-  const response = await handle(request, env, mockFetch);
+  const response = await handle(request, runtime, mockFetch);
   const text = await response.text();
   let data; try { data = JSON.parse(text); } catch { data = text; }
   return {status: response.status, data, text};
@@ -108,7 +115,9 @@ assert.equal(calls.filter(item => item.kind === 'part').length, 2);
 assert.deepEqual(calls.filter(item => item.kind === 'part').map(item => item.partseq), [0, 1]);
 const create = calls.find(item => item.kind === 'create');
 assert.deepEqual(create.blocks, [md5(payload.subarray(0, chunkSize)), md5(payload.subarray(chunkSize))]);
-assert.equal(create.rtype, '3');
+// rtype=2：同名但分片不同时由网盘自动改名，绝不覆盖已有原包。
+assert.equal(create.rtype, '2');
+assert.equal(calls.find(item => item.kind === 'precreate').rtype, '2');
 
 const result = await call('/api/backup/baidu/result', {method: 'POST', body: JSON.stringify({theme_id: 'theme-baidu-test', md5: md5(payload), result: upload.data})});
 assert.equal(result.status, 200, result.text);
@@ -116,7 +125,6 @@ assert.equal(result.data.item.original_baidu.key, '/apps/RedGarden/Red-Garden-Ba
 assert.equal(result.data.item.original_baidu_error, '');
 
 // 恢复场景：本地字节丢失，目录里已有文件 → 直接幂等补记，不再 precreate/PUT。
-const before = calls.length;
 const resumed = await call('/api/backup/baidu/upload', {method: 'POST', body: payload, headers: {
   'Content-Type': 'application/octet-stream',
   'X-Baidu-Filename': encodeURIComponent('百度备份测试.red'),
@@ -125,7 +133,8 @@ const resumed = await call('/api/backup/baidu/upload', {method: 'POST', body: pa
   'X-Baidu-Blocks': JSON.stringify(blocks),
 }});
 assert.equal(resumed.data.reused, true);
-assert.equal(calls.length, before + 1, '命中已有文件时只允许列目录，不得重新上传');
+assert.equal(calls.filter(item => item.kind === 'precreate').length, 1, '命中已有文件时不得重新预上传');
+assert.equal(calls.filter(item => item.kind === 'part').length, 2, '命中已有文件时不得重新分片上传');
 
 // 令牌过期：下一次查询应自动刷新，且刷新值写回 R2。
 const stored = JSON.parse(await (await bucket.get('system/baidu-backup-oauth.json')).text());
@@ -140,4 +149,26 @@ assert.equal(refreshed.access_token, 'at-refreshed');
 const denied = await handle(new Request(origin + '/api/backup/baidu/status', {headers: {Origin: origin}}), env, mockFetch);
 assert.equal(denied.status, 401);
 
-console.log('PASS: 百度网盘 OAuth、分片上传、幂等补记、令牌刷新与结果写回全部通过。');
+// 应用名没配成变量的场景：授权后列 /apps 自动认领唯一应用目录，并缓存到 R2。
+const bucket2 = new MemoryR2();
+const autoEnv = {ASSETS: bucket2, SYNC_WRITE_TOKEN: 'test-token', ALLOWED_ORIGINS: origin,
+  BAIDU_APP_KEY: 'appkey1234567890', BAIDU_SECRET_KEY: 'super-secret-should-never-leak'};
+await bucket2.put('system/library-v1.json', JSON.stringify({version: 1, revision: 'test', records: []}));
+const autoToken = await call('/api/backup/baidu/token', {method: 'POST', body: JSON.stringify({code: 'auth-code-2'}), runtime: autoEnv});
+assert.equal(autoToken.data.connected, true);
+const autoPayload = Buffer.alloc(1024, 3);
+const autoUpload = await call('/api/backup/baidu/upload', {method: 'POST', body: autoPayload, headers: {
+  'Content-Type': 'application/octet-stream',
+  'X-Baidu-Filename': encodeURIComponent('自动目录.red'),
+  'X-Baidu-Size': String(autoPayload.length),
+  'X-Baidu-MD5': md5(autoPayload),
+  'X-Baidu-Blocks': JSON.stringify([md5(autoPayload)]),
+}, runtime: autoEnv});
+assert.equal(autoUpload.status, 200, autoUpload.text);
+assert.equal(autoUpload.data.path, '/apps/RedGarden/Red-Garden-Backup/自动目录.red');
+const appCache = JSON.parse(await (await bucket2.get('system/baidu-backup-app.json')).text());
+assert.equal(appCache.appName, 'RedGarden');
+const appsListCalls = calls.filter(item => item.kind === 'list' && item.dir === '/apps').length;
+assert.equal(appsListCalls, 1, '应用目录只应自动识别一次，之后走 R2 缓存');
+
+console.log('PASS: 百度网盘 OAuth、分片上传、幂等补记、令牌刷新、应用目录自动识别与结果写回全部通过。');
