@@ -4,9 +4,9 @@
 //   node scripts/baidu-connect.mjs --code=<授权码>
 //   node scripts/baidu-connect.mjs --code=<授权码> --app-name=<应用名>
 //   node scripts/baidu-connect.mjs --check          (只复查现有令牌/目录)
-import {execFileSync} from "node:child_process";
+import {execSync} from "node:child_process";
 import {createHash} from "node:crypto";
-import {readFileSync, writeFileSync, mkdtempSync} from "node:fs";
+import {existsSync, readFileSync, writeFileSync, mkdtempSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 
@@ -26,12 +26,20 @@ const UPLOAD_API = "https://d.pcs.baidu.com/rest/2.0/pcs/superfile2";
 const TOKEN_API = "https://openapi.baidu.com/oauth/2.0/token";
 const BLOCK = 4 * 1024 * 1024;
 
+const LOCAL_TOKEN_FILE = args["local-token-file"] || "D:/Documents/Codex/.workbuddy/baidu-token.json";
+
 const md5 = bytes => createHash("md5").update(bytes).digest("hex");
 const noProxy = {...process.env};
-for (const key of ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]) delete noProxy[key];
+for (const key of ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"]) delete noProxy[key];
 
+// Windows 上 npx 是 npx.cmd，execFile 直调会 ENOENT，必须走 shell。
+function shellQuote(value) {
+  const text = String(value);
+  return /[\s"^&|<>%]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}
 function wrangler(...argv) {
-  return execFileSync("npx", ["--yes", "wrangler@4", ...argv], {env: noProxy, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"]});
+  const command = ["npx", "--yes", "wrangler@4", ...argv].map(shellQuote).join(" ");
+  return execSync(command, {env: noProxy, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true, shell: true});
 }
 function r2Put(key, data) {
   const dir = mkdtempSync(join(tmpdir(), "baidu-"));
@@ -43,8 +51,12 @@ function r2Get(key) {
   const dir = mkdtempSync(join(tmpdir(), "baidu-"));
   const file = join(dir, key.split("/").pop());
   try { wrangler("r2", "object", "get", `${BUCKET}/${key}`, "--remote", "--file=" + file); }
-  catch { return null; }
-  try { return JSON.parse(readFileSync(file, "utf8")); } catch { return null; }
+  catch { return localFallback(key); }
+  try { return JSON.parse(readFileSync(file, "utf8")); } catch { return localFallback(key); }
+}
+function localFallback(key) {
+  if (key !== TOKEN_KEY || !existsSync(LOCAL_TOKEN_FILE)) return null;
+  try { return JSON.parse(readFileSync(LOCAL_TOKEN_FILE, "utf8")); } catch { return null; }
 }
 
 async function jsonOf(response, label) {
@@ -52,7 +64,10 @@ async function jsonOf(response, label) {
   let data;
   try { data = JSON.parse(text); } catch { throw new Error(`${label} 返回非 JSON：${text.slice(0, 160)}`); }
   const errno = Number(data.errno ?? data.error_code ?? 0);
-  if (!response.ok || errno !== 0) throw new Error(`${label} 失败（${errno || response.status}）：${String(data.error_msg || data.error_description || data.error || "").slice(0, 200)}`);
+  if (!response.ok || errno !== 0) {
+    if (errno === 3) throw new Error(`${label} 被百度拒绝（error 3 Unsupported open api）：应用没有「网盘上传」权限，只读接口可用、写入不可用。需在百度网盘开放平台完成应用上线并开通上传权限。`);
+    throw new Error(`${label} 失败（${errno || response.status}）：${String(data.error_msg || data.error_description || data.error || "").slice(0, 200)}`);
+  }
   return data;
 }
 
@@ -62,7 +77,10 @@ async function exchange(code) {
   if (!data.access_token) throw new Error("百度未返回 access_token");
   const token = {access_token: data.access_token, refresh_token: data.refresh_token || "", expires_at: Date.now() + (Number(data.expires_in) || 30 * 86400) * 1000,
     name: String(data.baidu_user_name || ""), scope: String(data.scope || ""), updated_at: new Date().toISOString()};
-  r2Put(TOKEN_KEY, token);
+  // 授权码只能用一次：先落本地，再写 R2。写 R2 失败时令牌不会白丢。
+  writeFileSync(LOCAL_TOKEN_FILE, JSON.stringify(token, null, 2));
+  try { r2Put(TOKEN_KEY, token); }
+  catch (error) { console.error("WARN: 令牌已存本地 " + LOCAL_TOKEN_FILE + "，但写 R2 失败：" + String(error.message || error).slice(0, 200)); }
   return token;
 }
 
@@ -85,9 +103,15 @@ async function resolveAppName(token) {
 }
 
 async function ensureDir(dir, token) {
-  const body = new URLSearchParams({method: "create", access_token: token, path: dir, isdir: "1", size: "0", block_list: "[]", rtype: "1"});
-  try { await jsonOf(await fetch(FILE_API, {method: "POST", headers: {"User-Agent": "pan.baidu.com", "Content-Type": "application/x-www-form-urlencoded"}, body}), "创建目录"); }
-  catch { await listDir(dir, token); }
+  // 逐级建：应用首次写入前 /apps/<应用名> 并不存在，直接建子目录会 -9。
+  const segments = String(dir).split("/").filter(Boolean);
+  let current = "";
+  for (const segment of segments) {
+    current += `/${segment}`;
+    const body = new URLSearchParams({method: "create", access_token: token, path: current, isdir: "1", size: "0", block_list: "[]", rtype: "1"});
+    try { await jsonOf(await fetch(FILE_API, {method: "POST", headers: {"User-Agent": "pan.baidu.com", "Content-Type": "application/x-www-form-urlencoded"}, body}), `创建目录 ${current}`); }
+    catch (error) { if (/error 3/.test(error.message)) throw error; await listDir(current, token); }
+  }
 }
 
 async function selfTest(remoteDir, token) {
@@ -126,14 +150,17 @@ async function selfTest(remoteDir, token) {
       const query = new URLSearchParams({grant_type: "refresh_token", refresh_token: token.refresh_token, client_id: app.appKey, client_secret: app.secretKey});
       const data = await jsonOf(await fetch(`${TOKEN_API}?${query}`), "令牌刷新");
       token = {...token, access_token: data.access_token, refresh_token: data.refresh_token || token.refresh_token, expires_at: Date.now() + (Number(data.expires_in) || 30 * 86400) * 1000, updated_at: new Date().toISOString()};
-      r2Put(TOKEN_KEY, token);
+      writeFileSync(LOCAL_TOKEN_FILE, JSON.stringify(token, null, 2));
+      try { r2Put(TOKEN_KEY, token); } catch (error) { console.error("WARN: 刷新后的令牌写 R2 失败：" + String(error.message || error).slice(0, 200)); }
     }
   } else {
     if (!args.code) throw new Error("缺少 --code=<授权页面显示的授权码>");
     token = await exchange(args.code);
   }
+  // 兜底：本地有令牌但 R2 里没有/过期时补写一次。
+  try { r2Put(TOKEN_KEY, token); } catch (error) { console.error("WARN: 令牌写 R2 仍失败，网页端会显示未连接：" + String(error.message || error).slice(0, 200)); }
   const appName = await resolveAppName(token.access_token);
-  r2Put(APP_DIR_KEY, {appName, resolved_at: new Date().toISOString()});
+  try { r2Put(APP_DIR_KEY, {appName, resolved_at: new Date().toISOString()}); } catch {}
   const remoteDir = `/apps/${appName}/Red-Garden-Backup`;
   await ensureDir(remoteDir, token.access_token);
   const listing = await listDir(remoteDir, token.access_token);

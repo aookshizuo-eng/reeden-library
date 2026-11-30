@@ -1485,7 +1485,13 @@ async function baiduResponseJson(response, label) {
   let data;
   try { data = JSON.parse(text); } catch { throw problem(502, `${label} 返回非 JSON：${text.slice(0, 160)}`); }
   const errno = Number(data.errno ?? data.error_code ?? 0);
-  if (!response.ok || errno !== 0) throw problem(502, `${label}失败（${errno || response.status}）：${String(data.error_msg || data.error_description || data.error || "").slice(0, 300)}`);
+  if (!response.ok || errno !== 0) {
+    // 3 = Unsupported open api：应用还没开通「网盘上传」权限（读接口不受影响），
+    // 用户看到的必须是「去开放平台开通」，而不是一句看不懂的英文。
+    if (errno === 3) throw problem(403, `${label}被百度拒绝（error 3 Unsupported open api）：这个应用的「网盘上传」权限还没开通。只读接口可以正常用，写入必须先在百度网盘开放平台完成应用上线/开通上传权限。`);
+    if (errno === -9 || errno === 31066 || errno === 31063) throw problem(404, `${label}失败：网盘目录不存在（${errno}）`);
+    throw problem(502, `${label}失败（${errno || response.status}）：${String(data.error_msg || data.error_description || data.error || "").slice(0, 300)}`);
+  }
   return data;
 }
 async function baiduAccessToken(env, fetchImpl, forceRefresh = false) {
@@ -1538,11 +1544,22 @@ async function baiduRemoteDir(env, request, accessToken, fetchImpl) {
 const baiduReadyDirs = new Set();
 async function baiduEnsureDir(dir, accessToken, fetchImpl) {
   if (baiduReadyDirs.has(dir)) return;
-  try {
-    await baiduResponseJson(await baiduFetch(BAIDU_FILE_API, {method: "POST", headers: {"User-Agent": "pan.baidu.com", "Content-Type": "application/x-www-form-urlencoded"},
-      body: baiduForm({method: "create", access_token: accessToken, path: dir, isdir: "1", size: "0", block_list: "[]", rtype: "1"})}, fetchImpl), "百度创建备份目录");
-  } catch (error) {
-    await baiduListPage(dir, 0, accessToken, fetchImpl);
+  // 逐级建：/apps/<应用名> 可能还没被百度创建过（应用首次写入前不存在），
+  // 直接建 /apps/<应用名>/<备份目录> 会报 -9 目录不存在。
+  const segments = String(dir).split("/").filter(Boolean);
+  let current = "";
+  for (const segment of segments) {
+    current += `/${segment}`;
+    if (baiduReadyDirs.has(current)) continue;
+    try {
+      await baiduResponseJson(await baiduFetch(BAIDU_FILE_API, {method: "POST", headers: {"User-Agent": "pan.baidu.com", "Content-Type": "application/x-www-form-urlencoded"},
+        body: baiduForm({method: "create", access_token: accessToken, path: current, isdir: "1", size: "0", block_list: "[]", rtype: "1"})}, fetchImpl), "百度创建备份目录");
+    } catch (error) {
+      // 目录已存在（31061）属正常；其它错误先确认目录真能列出来，列不出来就如实抛出。
+      if (Number(error?.status) === 403) throw error;
+      await baiduListPage(current, 0, accessToken, fetchImpl);
+    }
+    baiduReadyDirs.add(current);
   }
   baiduReadyDirs.add(dir);
 }
