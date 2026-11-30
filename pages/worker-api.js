@@ -1479,6 +1479,9 @@ async function savePan123DirectResult(request, env) {
   const source = (await latestLibraryRecords(env, 'theme')).find(item => String(item.id) === themeId);
   if (!source) return json({error: "主题记录不存在"}, 404, request, env);
   const item = await savePan123Result(env, source, result?.ok ? result : null, error || (result?.ok ? "" : "123 直连备份未完成"), md5);
+  // savePan123Result 在记录已变更/不存在时返回 null。以前仍回 ok:true，浏览器以为
+  // 状态写回成功，库里却一直显示未备份/失败；这里明确让调用方重试或排队补写。
+  if (!item) return json({ok: false, error: "备份结果未能写回共享库：记录已变更，请重试"}, 409, request, env);
   return json({ok: true, item}, 200, request, env);
 }
 async function backupOriginalTo123(request, env, fetchImpl = fetch) {

@@ -936,13 +936,15 @@ async function transferFetch(url,options={},timeout=45000){
   try{return await fetch(url,{...options,signal});}
   catch(error){if(outer?.aborted)throw outer.reason;if(timer.aborted)throw new Error(`连接超时：${new URL(url,location.href).pathname}；文件已保留，可重试`);throw error;}
 }
-function uploadRequest(url,options,label){
+function uploadRequest(url,options,label,idleMs=60000){
   return new Promise((resolve,reject)=>{
     const signal=transferSignal();if(signal?.aborted){reject(signal.reason);return;}
     const xhr=new XMLHttpRequest();let idle,ended=false;
     const complete=(error,response)=>{if(ended)return;ended=true;clearTimeout(idle);signal?.removeEventListener('abort',abort);error?reject(error):resolve(response);};
     const abort=()=>{complete(signal?.reason||new Error('上传已暂停'));xhr.abort();};
-    const touch=()=>{clearTimeout(idle);idle=setTimeout(()=>{complete(new Error('上传连接 60 秒无响应；文件已保留，可重试'));xhr.abort();},60000);};
+    // 123 的分块直传走第三方节点，慢网络下单个分块可能长时间没有进度事件；
+    // 60 秒会被误判为断线并让整批停在中途。调用方可传入更宽松的空闲上限。
+    const touch=()=>{clearTimeout(idle);idle=setTimeout(()=>{complete(new Error(`上传连接 ${Math.round(idleMs/1000)} 秒无响应；文件已保留，可重试`));xhr.abort();},idleMs);};
     xhr.open(options.method,url);xhr.timeout=600000;
     for(const [key,value]of new Headers(options.headers))xhr.setRequestHeader(key,value);
     xhr.upload.onprogress=event=>{touch();if(event.lengthComputable)transferStage(`上传 ${formatBytes(event.loaded)} / ${formatBytes(event.total)}`,label);};
@@ -1443,7 +1445,9 @@ const deferredBackupCleanup=[];
 // 原包只备份到 123，不写 R2；入库阶段原包字节已在浏览器内存，暂存下来供
 // 紧随其后的备份直接复用。成功后释放；失败/暂停保留到本次会话内重试。
 const backupByteStash=new Map();
-function pendingPan123Backup(record){return !record.original_123?.key&&(backupByteStash.has(record.id)||!!record.original_url);}
+// 恢复/跨设备续传时既没有内存字节也没有 R2 原包，但记录里仍保留 original_md5
+// 和文件名，可以直接查 123 目录确认是否已上传并补记结果；不能把这些记录过滤掉。
+function pendingPan123Backup(record){return !record.original_123?.key&&(backupByteStash.has(record.id)||!!record.original_url||!!record.original_md5);}
 function pan123BackupEnabled(){return !!pan123BackupConfig().token && $('#backupTo123')?.checked!==false;}
 // 问题3：备份走的还是 Worker -> Cloudflare 海外出口 -> 123，这是慢+易失败的根因。
 // 登录/校验/列清单早已浏览器直连，唯独上传原包还留在海外中转。这里把控制面
@@ -1456,12 +1460,52 @@ function safePan123TransferUrl(value){
   if(url.protocol!=='https:'||url.username||url.password||(url.port&&url.port!=='443')||host==='localhost'||host.endsWith('.localhost')||/^\d{1,3}(\.\d{1,3}){3}$/.test(host))throw new Error('123 返回了不安全的传输地址');
   return url.href;
 }
+const PAN123_PENDING_RESULTS_KEY="reeden-pan123-pending-results";
+// 123 已收到文件、但 Worker 写回暂时失败时，不能把成功上传记成失败。结果先落在
+// 本机待写队列，下次备份/刷新时补写；这类错误单独标记，UI 不再显示「123 备份失败」。
+class Pan123SyncPending extends Error{}
+function queuedPan123Results(){
+  try{const items=JSON.parse(localStorage.getItem(PAN123_PENDING_RESULTS_KEY)||"[]");return Array.isArray(items)?items:[];}catch{return [];}
+}
+function saveQueuedPan123Results(items){
+  try{localStorage.setItem(PAN123_PENDING_RESULTS_KEY,JSON.stringify(items.slice(-200)));}catch{}
+}
+function queuePan123Result(payload){
+  const items=queuedPan123Results().filter(item=>item.theme_id!==payload.theme_id);
+  items.push({...payload,at:Date.now()});saveQueuedPan123Results(items);
+}
+async function flushPan123PendingResults(){
+  const items=queuedPan123Results();if(!items.length)return 0;
+  const remaining=[];
+  for(const item of items){
+    try{
+      const response=await transferFetch(apiUrl('/api/backup/123/result'),{method:'POST',headers:requestHeaders({'Content-Type':'application/json'}),body:JSON.stringify({theme_id:item.theme_id,md5:item.md5,result:item.result})},30000);
+      const data=await response.json().catch(()=>({}));
+      if(!response.ok||!data.ok||!data.item)throw new Error(data.error||`HTTP ${response.status}`);
+      const record=[...state.themes,...state.fonts,...state.assets].find(row=>row.id===item.theme_id);
+      if(record){Object.assign(record,data.item);updateCachedRecord(record);}
+    }catch{remaining.push(item);}
+  }
+  saveQueuedPan123Results(remaining);return items.length-remaining.length;
+}
 async function persistPan123BackupResult(record,md5,result){
-  const response=await transferFetch(apiUrl('/api/backup/123/result'),{method:'POST',headers:requestHeaders({'Content-Type':'application/json'}),body:JSON.stringify({theme_id:record.id,md5,result})},30000);
-  const data=await response.json().catch(()=>({}));
-  if(!response.ok||!data.ok)throw new Error(data.error||`备份结果写回失败（HTTP ${response.status}）`);
-  if(data.item){Object.assign(record,data.item);const current=state.themes.find(item=>item.id===record.id);if(current)Object.assign(current,data.item);updateCachedRecord(record);}
-  return data;
+  const payload={theme_id:record.id,md5,result};let lastError;
+  for(let attempt=0;attempt<3;attempt++){
+    if(transferController?.signal.aborted)throw transferController.signal.reason;
+    try{
+      const response=await transferFetch(apiUrl('/api/backup/123/result'),{method:'POST',headers:requestHeaders({'Content-Type':'application/json'}),body:JSON.stringify(payload)},30000);
+      const data=await response.json().catch(()=>({}));
+      if(!response.ok||!data.ok||!data.item)throw new Error(data.error||`备份结果写回失败（HTTP ${response.status}）`);
+      Object.assign(record,data.item);const current=state.themes.find(item=>item.id===record.id);if(current)Object.assign(current,data.item);updateCachedRecord(record);
+      return data;
+    }catch(error){
+      lastError=error;
+      if(attempt===2||transferController?.signal.aborted)break;
+      await new Promise(resolve=>setTimeout(resolve,600*(attempt+1)));
+    }
+  }
+  queuePan123Result(payload);
+  throw new Pan123SyncPending(`123 已上传成功，备份状态将在下次同步时补写（${lastError?.message||'写回失败'}）`);
 }
 // 备份批次共享的目录解析：同一 token + 目录只解析一次 FileId，避免逐主题重复列目录。
 function pan123ListFolderFactory(token){
@@ -1495,11 +1539,33 @@ async function pan123DirectBackup(record,codec,config,inMemoryBytes,context){
   let md5=record.original_md5;
   const fileName=(String(record.source_name||redDownloadLabel(record)).replace(/\.red$/i,'').replace(/[\\/:*?"<>|]/g,'_').slice(0,200)||'theme')+'.red';
   const folder=String(config.folder||'').replace(/^\/+|\/+$/g,'');
-  // 原包只备份到 123，正常入库直接用本地字节；只有历史记录（曾经存过 R2）
-  // 重试时才回退 R2。若原包未存 R2 且内存字节已释放，则明确提示重新选文件。
+  // 备份目录的 FileId 一批主题完全相同。旧实现每个主题都重新列目录找一遍，
+  // 一批 66 个主题就是 66 次重复往返。这里由批次解析一次，通过 context 共享。
+  const listFolder=context.listFolder||pan123ListFolderFactory(token);
+  const parent=await pan123BackupParent(token,folder,listFolder,context);
+  if(!md5&&inMemoryBytes?.length){
+    const hashed=await runCodecTask('hashes',{items:[{bytes:inMemoryBytes}],options:{concurrency:1}},async()=>({results:[{md5:await codec.md5Hex(inMemoryBytes)}]}));
+    md5=hashed.results[0].md5;record.original_md5=md5;updateCachedRecord(record);
+  }
+  // 恢复/跨设备续传时，入库阶段暂存的字节可能已经丢失，而新记录的原包只存 123、
+  // 不写 R2。必须先查 123 目录：文件若已上传成功就直接补记结果，不能因为本地
+  // 没有字节就判失败——这正是「123 里有、库里却显示失败」的根因。
+  let existing=null,listError=null;
+  try{existing=(await listFolder(parent)).find(item=>item&&String(item.FileName)===fileName);}catch(error){listError=error;}
+  if(existing){
+    if(Number(existing.Type)!==0)throw new Error('123 备份目录已有同名条目但不是文件，未覆盖');
+    const knownSize=inMemoryBytes?.length||Number(record.original_size)||0;
+    if(knownSize&&Number(existing.Size)!==knownSize)throw new Error('123 备份目录已有同名但不同的文件，未覆盖');
+    if(md5&&String(existing.Etag||'').toLowerCase()!==md5)throw new Error('123 备份目录已有同名但不同的文件，未覆盖');
+    const result={ok:true,provider:'123pan',key:folder?`${folder}/${fileName}`:fileName,fileId:String(existing.FileId),bytes:Number(existing.Size)||knownSize||0,sha256:record.original_sha256||'',reused:true,verified:true};
+    await persistPan123BackupResult(record,md5,result);return result;
+  }
+  // 目录里没有：需要本地字节。正常入库用暂存字节；只有历史记录（曾存过 R2）
+  // 重试时才回退 R2。两者都没有时明确提示重新选文件。
   let bytes=inMemoryBytes;
   if(!bytes){
-    if(!record.original_url)throw new Error('原包内存字节已释放且未存 R2，请重新选择文件后备份到 123');
+    if(listError&&!record.original_url)throw listError;
+    if(!record.original_url)throw new Error('123 目录里没有该文件，且原包字节已释放、未存 R2，请重新选择文件后备份到 123');
     transferStage('从 R2 读取原包（历史记录重试）',record.name||record.id);
     const raw=await transferFetch(assetUrl(record.original_url),{headers:requestHeaders()},180000);
     if(!raw.ok)throw new Error(`无法读取 R2 原包（HTTP ${raw.status}）`);
@@ -1510,17 +1576,7 @@ async function pan123DirectBackup(record,codec,config,inMemoryBytes,context){
     const result=await runCodecTask('hashes',{items:[{bytes}],options:{concurrency:1}},async()=>({results:[{md5:await codec.md5Hex(bytes)}]}));
     md5=result.results[0].md5;record.original_md5=md5;updateCachedRecord(record);
   }
-  // 备份目录的 FileId 一批主题完全相同。旧实现每个主题都重新列目录找一遍，
-  // 一批 66 个主题就是 66 次重复往返。这里由批次解析一次，通过 context 共享。
-  const listFolder=context.listFolder||pan123ListFolderFactory(token);
-  const parent=await pan123BackupParent(token,folder,listFolder,context);
-  const existing=(await listFolder(parent)).find(item=>item&&String(item.FileName)===fileName);
   const sha256=await codec.sha256Hex(bytes);
-  if(existing){
-    if(Number(existing.Type)!==0||Number(existing.Size)!==bytes.length||String(existing.Etag||'').toLowerCase()!==md5)throw new Error('123 备份目录已有同名但不同的文件，未覆盖');
-    const result={ok:true,provider:'123pan',key:folder?`${folder}/${fileName}`:fileName,fileId:String(existing.FileId),bytes:bytes.length,sha256,reused:true};
-    await persistPan123BackupResult(record,md5,result);return result;
-  }
   const info=await pan123DirectRequest(token,'/file/upload_request',{method:'POST',body:{driveId:0,duplicate:0,etag:md5,fileName,parentFileId:parent,size:bytes.length,type:0}});
   const uploadedNow=!info.Reuse;
   if(uploadedNow){
@@ -1535,7 +1591,7 @@ async function pan123DirectBackup(record,codec,config,inMemoryBytes,context){
       const auth=await pan123DirectRequest(token,parts===1?'/file/s3_upload_object/auth':'/file/s3_repare_upload_parts_batch',{method:'POST',body:{...common,partNumberStart:number,partNumberEnd:number+1}});
       const url=safePan123TransferUrl(auth?.presignedUrls?.[String(number)]);
       const chunk=bytes.subarray((number-1)*chunkSize,Math.min(bytes.length,number*chunkSize));
-      const response=await uploadRequest(url,{method:'PUT'},`${record.name||record.id} · 第 ${number}/${parts} 块`);
+      const response=await uploadRequest(url,{method:'PUT'},`${record.name||record.id} · 第 ${number}/${parts} 块`,180000);
       if(!response.ok)throw new Error(`123 分块上传失败（HTTP ${response.status}）`);
     });
     if(transferController?.signal.aborted)return {paused:true};
@@ -1580,6 +1636,8 @@ async function backupOriginalTo123(record,codec,inMemoryBytes,context){
     return direct;
   }catch(error){
     if(transferController?.signal.aborted)return {paused:true};
+    // 文件已经进 123，只是状态没写回共享库；不能标成「备份失败」让用户误以为要重传。
+    if(error instanceof Pan123SyncPending)return {ok:true,syncPending:true,note:error.message};
     const message=String(error?.message||'');
     // 只有浏览器直连本身不可达（CORS/网络）才回退 Worker；原包只备份到 123 的
     // 新记录没有 R2 副本，不能回退。会话过期、同名冲突也直接上报更诚实。
@@ -1618,7 +1676,9 @@ async function backupOriginalTo123ViaWorker(record,codec) {
   }
 }
 async function runPan123Backups(records) {
-  const pending=records.filter(pendingPan123Backup);if(!pending.length)return;
+  // 先把此前「123 已上传、状态没写回」的记录补记，避免重复上传和持续误报失败。
+  let synced=0;try{synced=await flushPan123PendingResults();}catch{}
+  const pending=records.filter(pendingPan123Backup);if(!pending.length){if(synced)renderThemes();return;}
   const status=$('#pan123BackupStatus');operationMessage(status,'压缩版已入 R2，正在把原包直接备份到 123…');backupPhaseActive=true;const previous=suppressCloudJob;suppressCloudJob=true;
   beginTransferProgress('压缩版已入 R2 · 原包直传 123',pending.length,pending.map(item=>item.name));$('#pauseTransfer').textContent='暂停 123 备份';
   let backed=0,issue='';
@@ -1660,6 +1720,8 @@ async function runPan123Backups(records) {
 }
 async function retryPan123Backups() {
   if(state.operation)return;await whenStorageReady();await ensureWriteAccess();
+  let synced=0;try{synced=await flushPan123PendingResults();}catch{}
+  if(synced)renderThemes();
   if(!pan123BackupConfig().token){operationMessage($('#pan123BackupStatus'),'请先连接 123 云盘。未备份的原包仍保留在本地或历史 R2 副本。',true);return;}
   setView('import');setOperation('backup-123');
   try{await runPan123Backups(state.themes.filter(pendingPan123Backup));}finally{setOperation('');}
