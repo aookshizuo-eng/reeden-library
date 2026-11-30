@@ -35,3 +35,12 @@
 # Server/CLI upload into the same Worker + R2 (token from the environment only):
 # REEDEN_SYNC_TOKEN=<token> node scripts/remote-import.mjs --dir <folder>
 # Optional original-RED backup: add --123-token <session> --123-folder <dir>
+
+# Baidu netdisk original-package backup (replaces 123):
+# npx wrangler@4 pages secret put BAIDU_APP_KEY
+# npx wrangler@4 pages secret put BAIDU_SECRET_KEY
+# Optional override when the account owns several Baidu apps:
+# npx wrangler@4 pages secret put BAIDU_APP_NAME
+# After the user authorizes, finish the handshake from the CLI:
+# node scripts/baidu-connect.mjs --code=<code>     (writes token to R2 + real upload self-test)
+# node scripts/baidu-connect.mjs --check           (re-check stored token / app folder)
