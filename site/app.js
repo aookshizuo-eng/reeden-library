@@ -1508,11 +1508,32 @@ async function persistPan123BackupResult(record,md5,result){
   throw new Pan123SyncPending(`123 已上传成功，备份状态将在下次同步时补写（${lastError?.message||'写回失败'}）`);
 }
 // 备份批次共享的目录解析：同一 token + 目录只解析一次 FileId，避免逐主题重复列目录。
+// 123 的 /file/list/new 每页最多 100 条，旧实现只取第一页：备份了几百个原包后，
+// 恢复时根本查不到已上传文件，于是把「是否继续？」的服务端提示当成失败。
+// 这里补上按 Next 游标翻页的 find，命中即停，避免整目录遍历的开销。
 function pan123ListFolderFactory(token){
-  return async(parent)=>{
-    const data=await pan123DirectRequest(token,'/file/list/new',{params:{driveId:0,limit:100,next:'0',orderBy:'file_id',orderDirection:'desc',parentFileId:String(parent),trashed:'false',SearchData:'',Page:1,OnlyLookAbnormalFile:0,event:'homeListFile',operateType:4,inDirectSpace:'false'}});
-    return Array.isArray(data.InfoList)?data.InfoList:[];
+  const requestPage=async(parent,next)=>{
+    const data=await pan123DirectRequest(token,'/file/list/new',{params:{driveId:0,limit:100,next,orderBy:'file_id',orderDirection:'desc',parentFileId:String(parent),trashed:'false',SearchData:'',Page:1,OnlyLookAbnormalFile:0,event:'homeListFile',operateType:4,inDirectSpace:'false'}});
+    return {items:Array.isArray(data.InfoList)?data.InfoList:[],next:String(data.Next??'-1')};
   };
+  const list=async(parent)=>(await requestPage(parent,'0')).items;
+  list.find=async(parent,name,maxPages=50)=>{
+    let next='0';
+    for(let page=0;page<maxPages;page++){
+      const {items,next:cursor}=await requestPage(parent,next);
+      const hit=items.find(item=>item&&String(item.FileName)===name);
+      if(hit)return hit;
+      if(!items.length||cursor==='-1'||cursor===''||cursor==='0'||cursor===next)return null;
+      next=cursor;
+    }
+    return null;
+  };
+  return list;
+}
+// 测试或外部注入的 listFolder 可能只是普通函数，这里统一取查找能力。
+function pan123FindInFolder(listFolder,parent,name,maxPages){
+  if(typeof listFolder?.find==='function')return listFolder.find(parent,name,maxPages);
+  return Promise.resolve(listFolder(parent)).then(items=>items?.find(item=>item&&String(item.FileName)===name)||null);
 }
 async function pan123BackupParent(token,folder,listFolder,context){
   if(context.parent!==undefined)return context.parent;
@@ -1521,10 +1542,10 @@ async function pan123BackupParent(token,folder,listFolder,context){
     let parent=0;
     for(const name of folder.split('/').filter(Boolean)){
       if(name.length>240||name==='.'||name==='..')throw new Error('123 备份目录名称无效');
-      let found=(await listFolder(parent)).find(item=>item&&String(item.FileName)===name);
+      let found=await pan123FindInFolder(listFolder,parent,name);
       if(!found){
         await pan123DirectRequest(token,'/file/upload_request',{method:'POST',body:{driveId:0,etag:'',fileName:name,parentFileId:parent,size:0,type:1,duplicate:0,NotReuse:true,event:'newCreateFolder',operateType:1}});
-        found=(await listFolder(parent)).find(item=>item&&String(item.FileName)===name);
+        found=await pan123FindInFolder(listFolder,parent,name);
       }
       if(!found||Number(found.Type)!==1)throw new Error(`123 备份目录不可用：${name}`);
       parent=Number(found.FileId);
@@ -1551,7 +1572,7 @@ async function pan123DirectBackup(record,codec,config,inMemoryBytes,context){
   // 不写 R2。必须先查 123 目录：文件若已上传成功就直接补记结果，不能因为本地
   // 没有字节就判失败——这正是「123 里有、库里却显示失败」的根因。
   let existing=null,listError=null;
-  try{existing=(await listFolder(parent)).find(item=>item&&String(item.FileName)===fileName);}catch(error){listError=error;}
+  try{existing=await pan123FindInFolder(listFolder,parent,fileName);}catch(error){listError=error;}
   if(existing){
     if(Number(existing.Type)!==0)throw new Error('123 备份目录已有同名条目但不是文件，未覆盖');
     const knownSize=inMemoryBytes?.length||Number(record.original_size)||0;
@@ -1577,7 +1598,26 @@ async function pan123DirectBackup(record,codec,config,inMemoryBytes,context){
     md5=result.results[0].md5;record.original_md5=md5;updateCachedRecord(record);
   }
   const sha256=await codec.sha256Hex(bytes);
-  const info=await pan123DirectRequest(token,'/file/upload_request',{method:'POST',body:{driveId:0,duplicate:0,etag:md5,fileName,parentFileId:parent,size:bytes.length,type:0}});
+  let info;
+  try{
+    info=await pan123DirectRequest(token,'/file/upload_request',{method:'POST',body:{driveId:0,duplicate:0,etag:md5,fileName,parentFileId:parent,size:bytes.length,type:0}});
+  }catch(error){
+    // 123 对同名文件会回一句「检测到 N 个同名文件…是否继续？」而不是直接返回 Reuse。
+    // 旧实现把这句服务端问句当成失败弹给用户，既看不到也没有继续入口。这里分页
+    // 重查目录：命中且大小/MD5 一致就幂等补记成功；内容不同绝不覆盖。
+    if(!/同名|是否继续|duplicate|文件已存在/i.test(String(error?.message||'')))throw error;
+    let conflicted=null;
+    try{conflicted=await pan123FindInFolder(listFolder,parent,fileName);}catch{}
+    if(conflicted){
+      if(Number(conflicted.Type)!==0)throw new Error('123 已有同名条目但不是文件，未覆盖');
+      const knownSize=bytes.length||Number(record.original_size)||0;
+      if((knownSize&&Number(conflicted.Size)!==knownSize)||(md5&&String(conflicted.Etag||'').toLowerCase()!==md5))
+        throw new Error('123 已有同名但内容不同的文件，未覆盖（请先在 123 改名或删除）');
+      const result={ok:true,provider:'123pan',key:folder?`${folder}/${fileName}`:fileName,fileId:String(conflicted.FileId),bytes:Number(conflicted.Size)||bytes.length,sha256,reused:true,verified:true,resolvedDuplicate:true};
+      await persistPan123BackupResult(record,md5,result);return result;
+    }
+    throw Object.assign(new Error('123 里已有同名原包，但目录暂时查不到。点「继续补记」即可，不需要重新上传。'),{duplicateConflict:true});
+  }
   const uploadedNow=!info.Reuse;
   if(uploadedNow){
     if(!info.Bucket||!info.Key||!info.StorageNode||!info.FileId)throw new Error('123 未返回完整上传参数，原包仍保留在本地');
@@ -1603,7 +1643,7 @@ async function pan123DirectBackup(record,codec,config,inMemoryBytes,context){
     // 一致就带上真实 FileId；暂时查不到也按 upload_complete 的结果记账，不再误报。
     let stored=null;
     for(let attempt=0;attempt<4;attempt++){
-      try{stored=(await listFolder(parent)).find(item=>item&&String(item.FileName)===fileName);}catch{}
+      try{stored=await pan123FindInFolder(listFolder,parent,fileName);}catch{}
       if(stored)break;
       if(transferController?.signal.aborted)return {paused:true};
       if(attempt<3)await new Promise(resolve=>setTimeout(resolve,600*(attempt+1)));
@@ -1614,13 +1654,11 @@ async function pan123DirectBackup(record,codec,config,inMemoryBytes,context){
     await persistPan123BackupResult(record,md5,result);return result;
   }
   // 复用已有文件（info.Reuse）：目录里应当能查到，用它的 FileId 记账。
-  let stored=(await listFolder(parent)).find(item=>item&&String(item.FileName)===fileName);
-  if(!stored){
-    for(let attempt=0;attempt<3;attempt++){
-      await new Promise(resolve=>setTimeout(resolve,600*(attempt+1)));
-      stored=(await listFolder(parent)).find(item=>item&&String(item.FileName)===fileName);
-      if(stored)break;
-    }
+  let stored=null;
+  for(let attempt=0;attempt<4;attempt++){
+    try{stored=await pan123FindInFolder(listFolder,parent,fileName);}catch{}
+    if(stored)break;
+    if(attempt<3)await new Promise(resolve=>setTimeout(resolve,600*(attempt+1)));
   }
   if(!stored)throw new Error('123 复用了同名文件，但目录暂未显示；本地原包仍在，可稍后重试');
   if(Number(stored.Type)!==0||Number(stored.Size)!==bytes.length||String(stored.Etag||'').toLowerCase()!==md5)
@@ -1718,30 +1756,38 @@ async function runPan123Backups(records) {
     backupPhaseActive=false;suppressCloudJob=previous;$('#pauseTransfer').textContent='暂停，稍后继续';renderThemes();updateBulkControls();
   }
 }
-async function retryPan123Backups() {
+async function retryPan123Backups(themes) {
   if(state.operation)return;await whenStorageReady();await ensureWriteAccess();
   let synced=0;try{synced=await flushPan123PendingResults();}catch{}
   if(synced)renderThemes();
   if(!pan123BackupConfig().token){operationMessage($('#pan123BackupStatus'),'请先连接 123 云盘。未备份的原包仍保留在本地或历史 R2 副本。',true);return;}
+  const targets=(Array.isArray(themes)?themes:state.themes).filter(pendingPan123Backup);
+  if(!targets.length){operationMessage($('#pan123BackupStatus'),'所选主题没有待补备份的原包');return;}
   setView('import');setOperation('backup-123');
-  try{await runPan123Backups(state.themes.filter(pendingPan123Backup));}finally{setOperation('');}
+  try{await runPan123Backups(targets);}finally{setOperation('');}
 }
 // 单条重试：从主题详情里点「重试备份」，只备份这一条，不动其他记录。
 async function retryOnePan123Backup(theme, button) {
   if(!theme||state.operation)return;
   await whenStorageReady();await ensureWriteAccess();
   const config=pan123BackupConfig();
-  if(!config.token){toast('请先连接 123 云盘');return;}
-  button.disabled=true;const label=button.textContent;button.textContent='备份中…';
+  const status=$('#themeDialogStatus');
+  if(!config.token){operationMessage(status,'请先连接 123 云盘',true);return;}
+  button.disabled=true;const label=button.textContent;button.textContent='补记中…';
+  operationMessage(status,'正在查询 123 并补记备份…');
   setOperation('backup-123-one');
   try{
     const codec=await browserCodec();
     const context={listFolder:pan123ListFolderFactory(config.token)};
     const result=await backupOriginalTo123(theme,codec,backupByteStash.get(theme.id),context);
-    if(result?.paused)toast('已暂停，原包仍保留');
-    else if(result?.error)toast(`备份失败：${result.error}`);
-    else{backupByteStash.delete(theme.id);toast('123 备份成功');openThemeDialog(theme.id);}
-  }catch(error){toast(`备份失败：${error.message}`);}
+    if(result?.paused)operationMessage(status,'已暂停，原包仍保留');
+    else if(result?.error)operationMessage(status,`备份失败：${result.error}`,true);
+    else{
+      backupByteStash.delete(theme.id);
+      openThemeDialog(theme.id);
+      operationMessage($('#themeDialogStatus'),'123 备份成功');
+    }
+  }catch(error){operationMessage(status,`备份失败：${error.message}`,true);}
   finally{button.disabled=false;button.textContent=label;setOperation('');}
 }
 // 123 的 /b/api 接口同样返回 Access-Control-Allow-Origin: *，浏览器可以用自己的
@@ -3553,6 +3599,11 @@ function updateBulkControls() {
   $$("#themeDialog form input, #themeDialog form button, #recordDialog form input, #recordDialog form button, #recordDialog [data-record-sync], #recordDialog [data-record-delete]").forEach(input => { input.disabled = Boolean(state.operation); });
   if($("#backupTo123"))$("#backupTo123").disabled=!!state.operation;
   if($("#retryPan123Backups"))$("#retryPan123Backups").disabled=!!state.operation||!state.themes.some(pendingPan123Backup);
+  if($("#bulkBackup123Theme")){
+    const pendingSelected=state.themes.filter(item=>(selections.theme.has(item.id)||selections.theme.has(String(item.id)))&&pendingPan123Backup(item)).length;
+    $("#bulkBackup123Theme").disabled=!!state.operation||!pendingSelected;
+    $("#bulkBackup123Theme").textContent=`补备份（${pendingSelected}）`;
+  }
   $("#selectDuplicateImports").disabled=![...state.review,...state.pending].some(item=>item.duplicateKind)||!!state.operation;
   $("#removeSelectedImports").disabled=!selections.review.size||!!state.operation;
   const chosenReview = state.review.filter(item => selections.review.has(item.staging_id));
@@ -4335,7 +4386,7 @@ function openThemeDialog(id) {
   $('#themeDialogSub').textContent = author;
   $('#themeDialogBody').innerHTML = `<div class="theme-dialog-preview">${previewImage(preview.url, `${title} · ${previewKind(theme.preview_details)}`, '', theme.preview_details)}${preview.url ? '<p class="preview-hint">点击图片放大</p>' : ''}</div>
     <div class="theme-dialog-details">
-      <div class="theme-detail-status"><span class="badge ${savedToCloud(theme) ? 'is-good' : ''}">${escapeHtml(syncLabel(theme))}</span><span class="badge${theme.original_123?.key ? ' is-good' : theme.original_123_error ? ' is-bad' : ''}"${theme.original_123_error ? ` title="${escapeHtml(theme.original_123_error)}"` : ''}>${backup}</span>${theme.original_123_error ? `<button class="text-button" type="button" data-retry-123="${escapeHtml(String(theme.id))}">重试备份</button>` : ''}</div>${theme.original_123_error ? `<p class="inline-error">${escapeHtml(theme.original_123_error)}</p>` : ''}
+      <div class="theme-detail-status"><span class="badge ${savedToCloud(theme) ? 'is-good' : ''}">${escapeHtml(syncLabel(theme))}</span><span class="badge${theme.original_123?.key ? ' is-good' : theme.original_123_error ? ' is-bad' : ''}"${theme.original_123_error ? ` title="${escapeHtml(theme.original_123_error)}"` : ''}>${backup}</span></div>${theme.original_123_error ? `<div class="backup-retry-note" role="alert"><p>${escapeHtml(theme.original_123_error)}</p><div class="backup-retry-actions"><button class="secondary-button" type="button" data-retry-123="${escapeHtml(String(theme.id))}">${/同名|是否继续|duplicate/i.test(String(theme.original_123_error)) ? '继续补记' : '重试备份'}</button><button class="text-button" type="button" data-retry-all-123>批量补全部失败</button></div></div>` : ''}
       <div class="theme-size-summary">${original && compressed && original !== compressed ? `<span>${formatBytes(original)}</span><span aria-label="压缩为">→</span>` : ''}<strong>${compressed || original ? formatBytes(compressed || original) : '体积未记录'}</strong>${reduction ? `<span class="theme-size-saving">${reduction}</span>` : ''}</div>
       ${tags.length ? `<div class="theme-detail-tags">${tags.slice(0, 5).map(tag => `<span class="category-chip">${escapeHtml(tag)}</span>`).join('')}${tags.length > 5 ? `<span class="field-help">另 ${tags.length - 5} 项</span>` : ''}</div>` : ''}
       <div class="theme-dialog-actions">
@@ -4405,6 +4456,10 @@ function openThemeDialog(id) {
   });
   $("#themeDialogSync")?.addEventListener("click", () => { dialog.close(); syncTheme(theme.id); });
   $("#themeDialogBody [data-retry-123]")?.addEventListener("click", event => retryOnePan123Backup(theme, event.currentTarget));
+  $("#themeDialogBody [data-retry-all-123]")?.addEventListener("click", () => {
+    $("#themeDialog")?.close();
+    retryPan123Backups().catch(error => operationMessage($('#pan123BackupStatus'), error.message, true));
+  });
   $("#themeDialogRebuild")?.addEventListener("click", async event => {
     const button = event.currentTarget;
     button.disabled = true; button.textContent = "正在更新…";
@@ -7369,6 +7424,11 @@ $("#unifiedFolderInput").addEventListener("change", async event => { await impor
 $('#backupTo123').checked=localStorage.getItem('reeden-backup-123-enabled')==='on'||(localStorage.getItem('reeden-backup-123-enabled')===null&&!!pan123BackupConfig().token);
 $('#backupTo123').addEventListener('change',event=>setBackup123Enabled(event.target.checked));
 $('#retryPan123Backups').addEventListener('click',()=>retryPan123Backups().catch(error=>operationMessage($('#pan123BackupStatus'),error.message,true)));
+$('#bulkBackup123Theme')?.addEventListener('click',()=>{
+  const selected=state.themes.filter(item=>(selections.theme.has(item.id)||selections.theme.has(String(item.id)))&&pendingPan123Backup(item));
+  if(!selected.length){toast('所选主题没有待补备份的原包');return;}
+  retryPan123Backups(selected).catch(error=>operationMessage($('#pan123BackupStatus'),error.message,true));
+});
 $("#localCleanupEnabled").checked = localCleanupEnabled();
 $("#localCleanupEnabled").addEventListener("change", event => {
   try { localStorage.setItem(LOCAL_CLEANUP_KEY, event.target.checked ? "1" : "0"); } catch {}
