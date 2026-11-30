@@ -1760,7 +1760,9 @@ function pan123Failure(error,context="direct") {
   return error?.message || "123 请求未完成";
 }
 async function pan123Fetch(url, options = {}) {
-  const response = await fetch(url, {...options, signal: options.signal || AbortSignal.timeout(15000)});
+  // 123 控制面在移动网络下偶尔超过 15 秒，旧上限会把整批备份误停在中途，
+  // 之后即使文件已经上传成功，也会被当成失败留给「重试」去补记。
+  const response = await fetch(url, {...options, signal: options.signal || AbortSignal.timeout(30000)});
   const data = await response.json().catch(() => null);
   if (!data) throw new Error(`123 返回了无法识别的内容（HTTP ${response.status}），请使用官方网页完成登录验证。`);
   if (!response.ok) throw new Error(`123 接口 HTTP ${response.status}：${data.message || data.msg || "请求被拒绝"}`);
