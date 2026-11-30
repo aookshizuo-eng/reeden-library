@@ -1017,6 +1017,7 @@ function redAssetCategory(info) {
   const kind = redPartKind(info?.entries, info);
   if (kind === "gallery") return "图集";
   if (kind === "highlight") return "高亮";
+  if (kind === "titleStyle") return "标题样式";
   // 阅读主题（v1 阅读配色/高亮方案）以前当主题入库，现在和主题库分开：
   // 它只改阅读页，没有书架和启动图，放在收藏库「阅读主题」里更好找。
   if (kind === "reader") return "阅读主题";
@@ -2551,6 +2552,13 @@ function redPartKind(entries, info = {}) {
   const names = (entries || []).map(entry => String(entry?.name || ""));
   if (/coverGallery/i.test(resourceType)) return "gallery";
   if (/highlight/i.test(resourceType)) return "highlight";
+  // Reeden 的「标题样式」是 readerTitleStyle 私有包：只改阅读页标题样式，
+  // 没有书架/启动图，不属于应用主题。旧版没认这个 resourceType，整批被当
+  // 主题入库（预览只有一张单图），应和封面图集/高亮一样收进收藏库。
+  if (/readerTitleStyle|titleStyle/i.test(resourceType)) return "titleStyle";
+  // 文件名兜底要早于 themeBundle：Reeden 导出的标题样式固定以「标题样式 - 」
+  // 开头，即便 header 缺失或写成 themeBundle 也不该被当完整主题。
+  if (/标题样式|自制标题/i.test(String(info?.source_name || info?.name || ""))) return "titleStyle";
   // themeBundle 是完整应用主题（书架 / 封面 / 启动图），不是可拆的部件。
   // 加密包里目录不可读，角色识别可能只认出阅读背景，不能因此判成阅读主题。
   if (/themeBundle/i.test(resourceType)) return "";
@@ -2571,13 +2579,13 @@ function redPartKind(entries, info = {}) {
   const rootMeta = names.some(name => /^meta\.json$/i.test(name));
   const rootCovers = names.filter(name => /^[^/]+\.(jpe?g|png|webp|gif|avif)$/i.test(name)).length;
   if (rootMeta && rootCovers > 0 && !names.some(name => /(^|\/)theme\.json$/i.test(name))) return "gallery";
-  // v2 加密主题的目录是密文，文件名不可信：认不出部件类型就按普通主题处理。
+  // v2 加密主题的目录是密文，认不出部件类型就按普通主题处理。
+  const sourceName = String(info?.source_name || info?.name || "");
   if (String(info?.container_format || "") === "red_private_v2") return "";
   const roles = new Set((entries || []).map(entry => entry?.role || previewRole(entry?.name)));
   // 只有「没有书架 / 启动图 / 封面 / 轮播 / 图标」的包才算阅读主题：
   // 完整应用主题里也带 reader_schema，不加这条会把整包误判成部件。
   if (roles.has("reader") && !["shelf", "splash", "cover", "carousel", "card", "icon"].some(role => roles.has(role))) return "reader";
-  const sourceName = String(info?.source_name || info?.name || "");
   if (/封面图集|图集/.test(sourceName)) return "gallery";
   if (/高亮/.test(sourceName)) return "highlight";
   return "";
@@ -3377,6 +3385,17 @@ function storageSettingsPending() {
 }
 function autoSyncEnabled() { return browserSyncEnabled() || (r2Enabled() && state.storage?.library?.autoSync); }
 function savedToCloud(record) { return record.saved_to_cloud === true || (record.sync_status?.library === "synced" && record.local_status === "cloud_only" && !record.sync_error); }
+// 上传确认区「本批分类」：一次给整批文件加同一组分类。逗号/顿号/中文逗号分隔，
+// 留空返回空数组。三处入库（主题、字体、收藏）都合并它，保证所有入口一致。
+function batchImportCategories() {
+  const raw = $("#batchImportCategory")?.value || "";
+  return [...new Set(String(raw).split(/[,，、;；\s]+/).map(item => item.trim()).filter(Boolean))].slice(0, 20);
+}
+function withBatchCategories(list) {
+  const extra = batchImportCategories();
+  const base = Array.isArray(list) ? list.filter(Boolean).map(item => String(item).trim()).filter(Boolean) : [];
+  return [...new Set([...base, ...extra])];
+}
 function pendingIds() { return state.pending.map(item => item.id); }
 function eligibleIds(kind) {
   if (kind === "review") return [...state.review.filter(item => !isAssetBusy("staging", item.staging_id)).map(item => item.staging_id), ...pendingIds()];
@@ -4703,7 +4722,7 @@ function fontMatchesCategory(font) {
 // 之前用「有没有作者/风格」判未分类，导致图集、SVG 同时出现在两个标签里。
 function assetPrimaryCategory(asset) {
   const category = assetRedCategory(asset);
-  if (category === "图集" || category === "高亮" || category === "阅读主题") return category;
+  if (["图集", "高亮", "阅读主题", "标题样式"].includes(category)) return category;
   const type = String(asset.asset_type || asset.extension || "").toLowerCase();
   if (type === "svg") return "SVG";
   if (type === "html" || type === "") return "HTML";
@@ -4724,7 +4743,7 @@ function assetRedCategory(asset) {
 // 作者是独立字段，和类型分开存。类型词（高亮规则 / 封面图集 …）和「作者未记录」
 // 这类占位曾经被写进 author 或当成作者显示，卡片上就出现了「作者：高亮规则」。
 // 这里统一清洗：这些值一律视为空，留给用户自己填。
-const ASSET_AUTHOR_PLACEHOLDERS = new Set(["作者未记录", "未记录", "未知作者", "佚名", "未填写", "未知", "unknown", "高亮规则", "高亮包", "封面图集", "图集", "阅读主题", "应用主题", "主题部件", "主题", "字体"]);
+const ASSET_AUTHOR_PLACEHOLDERS = new Set(["作者未记录", "未记录", "未知作者", "佚名", "未填写", "未知", "unknown", "高亮规则", "高亮包", "封面图集", "图集", "阅读主题", "应用主题", "主题部件", "标题样式", "主题", "字体"]);
 function assetAuthor(record) {
   const value = String(record?.author || "").trim();
   if (!value) return "";
@@ -4751,6 +4770,7 @@ const ASSET_FILTER_TABS = [
   { value: "gallery", label: "封面图集", category: "图集" },
   { value: "highlight", label: "高亮包", category: "高亮" },
   { value: "reader", label: "阅读主题", category: "阅读主题" },
+  { value: "titleStyle", label: "标题样式", category: "标题样式" },
   { value: "svg", label: "SVG", category: "SVG" },
   { value: "html", label: "HTML", category: "HTML" },
   { value: "ungrouped", label: "未分类", category: "未分类" },
@@ -5636,7 +5656,7 @@ async function commitThemes(ids = [...selections.review]) {
             transferStage("写入收藏记录", name);
             const record = await uploadBrowserRecord({
               kind: "asset", id: `asset-${assetSha.slice(0, 16)}`, asset_type: "red", extension: "red",
-              category: redAsset, red_category: redAsset, preview_kind: item.info?.preview_details?.kind || "", file_name: fileName, name: item.info?.name || name, author: assetAuthor({author: item.info?.author}), style: "", tags: [],
+              category: redAsset, red_category: redAsset, preview_kind: item.info?.preview_details?.kind || "", file_name: fileName, name: item.info?.name || name, author: assetAuthor({author: item.info?.author}), style: "", tags: withBatchCategories([]),
               sha256: assetSha, original_sha256: assetSha, bytes: raw.length, mime: "application/octet-stream",
               container_format: item.info?.container_format || "", compression_supported: item.info?.compression_supported !== false,
               object_url: objectPath, url: objectPath, preview_url: previewPath,
@@ -5681,7 +5701,7 @@ async function commitThemes(ids = [...selections.review]) {
             sha256: assetSha, original_sha256: originalSha, original_size: raw.length, compressed_size: compressedBytes.length,
             compression_supported: item.info?.container_format!=='red_v1_gzip'&&!privatePreserved,container_format:item.info?.container_format, status:item.info?.container_format==='red_v1_gzip'||privatePreserved?'browser_original':"browser_compressed", source_name: item.info.source_name,
             // 色系识别：把主色系 + 明暗/阅读属性一起写进类别，别只存一个 auto_category。
-            categories: [...new Set([...(item.info.auto_categories || [item.info.auto_category]), ...(item.info.categories || [])].map(value => String(value || "").trim()).filter(Boolean))],
+            categories: withBatchCategories([...(item.info.auto_categories || [item.info.auto_category]), ...(item.info.categories || [])]),
             auto_categories: item.info.auto_categories || (item.info.auto_category ? [item.info.auto_category] : []),
             compressed_url: compressedPath, library_url: compressedPath, preview_light_url: previewPath, preview_dark_url: "", preview_details: previewDetails,
             saved_to_cloud: true, cloud: "cloudflare_r2", sync_status: { library: "synced" }, sync_error: "", original_url: originalPath,
@@ -6093,7 +6113,7 @@ async function importFonts(files, options = {}) {
           const record = await uploadBrowserRecord({
             kind: "font", id: `font-${info.sha256.slice(0, 16)}`, sha256: info.sha256, file_name: file.name,
             family: analysis.family || file.name.replace(/\.[^.]+$/, ""), subfamily: analysis.subfamily || "Regular", extension: info.extension, bytes: info.bytes,
-            style: analysis.style, style_source: analysis.source, glyph_method: analysis.method, glyph_error: analysis.error || "", glyph_analysis: analysis.features, tags: [],
+            style: analysis.style || batchImportCategories()[0] || "", style_source: analysis.source, glyph_method: analysis.method, glyph_error: analysis.error || "", glyph_analysis: analysis.features, tags: withBatchCategories([]),
             url: fontPath, view_url: fontPath, preview_url: previewPath, preview_kind: previewPath ? "specimen-v2" : "", preview_state: previewPath ? "generated" : "disabled", preview_error: "", saved_to_cloud: true, cloud: "cloudflare_r2", sync_status: { library: "synced" }, sync_error: ""
           }, codec);
           await completeLocalFiles([file]);
@@ -6237,7 +6257,7 @@ async function importAssets(files, options = {}) {
           const record = await uploadBrowserRecord({
             kind: "asset", id: `asset-${hash.slice(0, 16)}`, asset_type: extension === "svg" ? "svg" : "html", extension,
             file_name: fileName, ...(fileName !== file.name ? { source_file_name: file.name } : {}),
-            name: base, author: "", style: "", tags: [], sha256: hash, bytes: bytes.length,
+            name: base, author: "", style: "", tags: withBatchCategories([]), sha256: hash, bytes: bytes.length,
             mime, object_url: objectPath, url: objectPath, preview_url: previewPath, saved_to_cloud: true, cloud: "cloudflare_r2", sync_status: { library: "synced" }, sync_error: ""
           }, codec);
           await completeLocalFiles([file]);
