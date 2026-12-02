@@ -1730,13 +1730,20 @@ async function baiduRoutes(request, env, url, fetchImpl) {
     if (!uploadid) throw problem(502, "百度预上传未返回 uploadid");
     const uploadedMd5 = [...blocks];
     if (Number(precreate.return_type) !== 2) {
-      for (let index = 0; index < expectedParts; index++) {
-        const chunk = bytes.subarray(index * BAIDU_BLOCK_SIZE, Math.min(size, (index + 1) * BAIDU_BLOCK_SIZE));
-        const query = new URLSearchParams({method: "upload", access_token: accessToken, type: "tmpfile", path: remotePath, uploadid, partseq: String(index)});
-        const form = new FormData(); form.set("file", new Blob([chunk], {type: "application/octet-stream"}), name);
-        const uploaded = await baiduResponseJson(await baiduFetch(`${BAIDU_UPLOAD_API}?${query}`, {method: "POST", headers: {"User-Agent": "pan.baidu.com"}, body: form}, fetchImpl), `百度分片上传 ${index + 1}/${expectedParts}`);
-        if (uploaded.md5) uploadedMd5[index] = String(uploaded.md5);
-      }
+      // 分片彼此独立，串行上传会把 RTT 累加 N 次；并发 4 片能明显缩短大原包时间。
+      // 结果按下标写回，顺序不影响最终 block_list。
+      let nextPart = 0;
+      const uploadNext = async () => {
+        while (nextPart < expectedParts) {
+          const index = nextPart++;
+          const chunk = bytes.subarray(index * BAIDU_BLOCK_SIZE, Math.min(size, (index + 1) * BAIDU_BLOCK_SIZE));
+          const query = new URLSearchParams({method: "upload", access_token: accessToken, type: "tmpfile", path: remotePath, uploadid, partseq: String(index)});
+          const form = new FormData(); form.set("file", new Blob([chunk], {type: "application/octet-stream"}), name);
+          const uploaded = await baiduResponseJson(await baiduFetch(`${BAIDU_UPLOAD_API}?${query}`, {method: "POST", headers: {"User-Agent": "pan.baidu.com"}, body: form}, fetchImpl), `百度分片上传 ${index + 1}/${expectedParts}`);
+          if (uploaded.md5) uploadedMd5[index] = String(uploaded.md5);
+        }
+      };
+      await Promise.all(Array.from({length: Math.min(4, expectedParts)}, uploadNext));
     }
     const createFields = {path: remotePath, size: String(size), isdir: "0",
       block_list: JSON.stringify(uploadedMd5), uploadid, rtype: "2", local_ctime: Math.floor(Date.now() / 1000), local_mtime: Math.floor(Date.now() / 1000), mode: "3"};
@@ -1922,6 +1929,9 @@ async function maintenance(request,env) {
 }
 
 async function routeRequest(request, env, fetchImpl = fetch) {
+  // Pages 入口历史上把 ExecutionContext 传到这里；那不是 fetch 实现。
+  // 兜底成全局 fetch，避免上游请求抛 "fetchImpl is not a function"。
+  if (typeof fetchImpl !== "function") fetchImpl = fetch;
   const url = new URL(request.url);
   if (request.method === "OPTIONS") {
     if (!originAllowed(request, env)) return response("", 403, request, env);
@@ -1981,7 +1991,8 @@ async function routeRequest(request, env, fetchImpl = fetch) {
 }
 
 export async function handle(request,env,fetchImpl = fetch) {
-  try{return await routeRequest(request,env,fetchImpl);}catch(error){return json({error:error?.message||'请求失败'},error?.status||500,request,env);}
+  const fetcher = typeof fetchImpl === "function" ? fetchImpl : fetch;
+  try{return await routeRequest(request,env,fetcher);}catch(error){return json({error:error?.message||'请求失败'},error?.status||500,request,env);}
 }
 export default {fetch: handle};
 
