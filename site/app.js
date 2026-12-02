@@ -1743,8 +1743,10 @@ async function backupOriginalToBaidu(record,codec,inMemoryBytes){
     // 目录查不到不能当失败：只有完全没有字节来源时才需要报错。
     if(!inMemoryBytes?.length&&!record.original_url)throw error;
   }
-  const md5Matches=!checked?.item?.md5||String(checked.item.md5).toLowerCase()===md5;
-  if(checked?.exists&&checked?.matches&&md5Matches){
+  // 注意：百度 list 返回的 md5 是它自己的秒传码（可能含非 hex 字符），不等于标准文件 MD5，
+  // 不能拿来和我们的 md5 比对，否则永远判「内容不同」→ 已有文件被重复上传并改名。
+  // 同名 + 同大小即视为可复用；Worker 侧 create 用 rtype=2，真有不同内容也不会覆盖。
+  if(checked?.exists&&checked?.matches){
     const existing={ok:true,provider:'baidu',key:checked.path,fileId:String(checked.item?.fs_id||''),bytes:Number(checked.item?.size)||size,sha256:record.original_sha256||'',reused:true,verified:true};
     await persistPan123BackupResult(record,md5,existing);return existing;
   }
