@@ -125,6 +125,10 @@ if (!app.includes('"X-Content-SHA256": sha')) errors.push("site/app.js 上传时
 if (!workerApi.includes('"stage", "current"')) errors.push("pages/worker-api.js 的 updateJob 丢弃 current，后台任务看不出在传哪个文件");
 if (!workerApi.includes("const hasAutoCategories = Object.hasOwn(payload, \"auto_categories\")") || !workerApi.includes('kind === "theme" && hasAutoCategories ? {auto_categories')) errors.push("pages/worker-api.js 的分类接口不能清除自动生成的类别，用户删掉的 auto tag 会复活");
 if (!workerApi.includes("async function savePan123DirectResult") || !workerApi.includes("return savePan123DirectResult(request, env)")) errors.push("pages/worker-api.js 缺少浏览器直连备份的结果写回接口，直连上传会无处落库");
+// Pages 入口第三个参数必须是 fetch 实现；传 ExecutionContext 会让百度备份全部报 fetchImpl is not a function。
+const pagesWorkerEntry = await readFile(path.join(root, "pages", "_worker.js"), "utf8");
+if (!pagesWorkerEntry.includes("ASSETS: env.R2_ASSETS }, fetch)")) errors.push("pages/_worker.js 把 ExecutionContext 当 fetch 实现传进了 API，百度备份会报 fetchImpl is not a function");
+if (!workerApi.includes('typeof fetchImpl !== "function"')) errors.push("pages/worker-api.js 缺少 fetchImpl 兜底，非标准入口调用会整批失败");
 if (!app.includes("-原包") || !app.includes("-压缩")) errors.push("site/app.js 未给原包/压缩包加可读后缀");
 if (!app.includes("revealTransferProgress")) errors.push("site/app.js 未在确认后滚动到本批进度面板");
 // 预览图四周不许再出现固定 16/28px 的衬白；进度条也不许再放回待确认区，
