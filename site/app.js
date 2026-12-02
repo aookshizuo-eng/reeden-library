@@ -535,6 +535,8 @@ async function loadLibraryAfterConnection({fromSave = false} = {}) {
     status("正在读取共享库（2/3 记录清单）…");
     await Promise.all([loadThemes(), loadFonts(), loadAssets(), ...(browserSyncEnabled() ? [] : [loadPendingThemes()])]);
     if (!current()) return;
+    await clearStaleBackupErrors();
+    if (!current()) return;
     status("正在读取共享库（3/3 任务进度）…");
     if (state.activeView === "jobs" || activeJobs().length || (autoResumeQueueEnabled() && (!jobsSnapshotAt || Date.now() - jobsSnapshotAt > 300000))) await loadJobs();
     else renderJobs();
@@ -770,6 +772,21 @@ function applyBatchResults(results, targets) {
     }
   }
   return {done, failures};
+}
+// 曾经修过的 Worker 错误会作为失败原因永久留在记录里，界面会一直显示
+// 「fetchImpl is not a function」之类已失效的提示。启动时清掉这类历史错误，
+// 让「重试备份」成为唯一入口，而不是把用户吓去重新导入。
+const STALE_BACKUP_ERRORS=[/fetchImpl is not a function/i,/Unsupported open api/i,/access_token 放错位置/i];
+let staleBackupErrorsChecked=false;
+async function clearStaleBackupErrors(){
+  if(staleBackupErrorsChecked||!browserSyncEnabled())return;
+  staleBackupErrorsChecked=true;
+  const targets=state.themes.filter(record=>["original_baidu_error","original_123_error"].some(key=>{
+    const value=String(record?.[key]||"");return value&&STALE_BACKUP_ERRORS.some(re=>re.test(value));
+  }));
+  if(!targets.length)return;
+  const changes=targets.map(record=>({kind:"theme",id:record.id,record_sha256:record.record_sha256,original_baidu_error:"",original_123_error:""}));
+  try{applyBatchResults(await patchRecordsBatch(changes),targets);}catch{}
 }
 function invalidateBrowserLibraryRecords() {
   browserLibraryRecordsCache = undefined;
@@ -1620,7 +1637,7 @@ async function pan123DirectBackup(record,codec,config,inMemoryBytes,context){
   let bytes=inMemoryBytes;
   if(!bytes){
     if(listError&&!record.original_url)throw listError;
-    if(!record.original_url)throw new Error('123 目录里没有该文件，且原包字节已释放、未存 R2，请重新选择文件后备份到 123');
+    if(!record.original_url)throw new Error('123 目录里没有该文件，本机暂存也已释放；请在详情里点「重新选择原文件」，只补备份，不用重新导入');
     transferStage('从 R2 读取原包（历史记录重试）',record.name||record.id);
     const raw=await transferFetch(assetUrl(record.original_url),{headers:requestHeaders()},180000);
     if(!raw.ok)throw new Error(`无法读取 R2 原包（HTTP ${raw.status}）`);
@@ -1703,12 +1720,14 @@ async function pan123DirectBackup(record,codec,config,inMemoryBytes,context){
 // 百度上传接口不支持跨域，字节必须经 Worker 中转。为避免 123 那种「本地字节
 // 丢了就误判失败」，这里同样先查百度目录：同路径同大小即幂等补记，不重传。
 async function backupOriginalToBaidu(record,codec,inMemoryBytes){
+  // 重试/刷新后内存字节可能已丢，先查本机持久暂存；R2 原包仍是最后兜底。
+  if(!inMemoryBytes?.length)inMemoryBytes=await loadBackupBytes(record.id);
   let md5=record.original_md5;
   if(!md5&&inMemoryBytes?.length){
     const hashed=await runCodecTask('hashes',{items:[{bytes:inMemoryBytes}],options:{concurrency:1}},async()=>({results:[{md5:await codec.md5Hex(inMemoryBytes)}]}));
     md5=hashed.results[0].md5;record.original_md5=md5;updateCachedRecord(record);
   }
-  if(!/^[a-f0-9]{32}$/i.test(String(md5||'')))throw new Error('缺少原包 MD5，请重新选择文件后备份到百度网盘');
+  if(!/^[a-f0-9]{32}$/i.test(String(md5||'')))throw new Error('缺少原包 MD5，请在详情里点「重新选择原文件」补上校验值');
   md5=String(md5).toLowerCase();
   const baseName=(String(record.source_name||redDownloadLabel(record)).replace(/\.red$/i,'').replace(/[\\/:*?"<>|]/g,'_').slice(0,180)||'theme');
   let fileName=baseName+'.red';
@@ -1733,7 +1752,7 @@ async function backupOriginalToBaidu(record,codec,inMemoryBytes){
   if(checked?.exists)fileName=`${baseName}-${md5.slice(0,8)}.red`;
   let bytes=inMemoryBytes;
   if(!bytes){
-    if(!record.original_url)throw new Error('百度网盘里没有该原包，且原包字节已释放、未存 R2，请重新选择文件后备份');
+    if(!record.original_url)throw new Error('百度网盘里没有该原包，本机暂存也已释放；请在详情里点「重新选择原文件」，只补备份，不用重新导入');
     transferStage('从 R2 读取原包（历史记录重试）',record.name||record.id);
     const raw=await transferFetch(assetUrl(record.original_url),{headers:requestHeaders()},180000);
     if(!raw.ok)throw new Error(`无法读取 R2 原包（HTTP ${raw.status}）`);
@@ -1766,6 +1785,7 @@ async function backupOriginalTo123(record,codec,inMemoryBytes,context){
     }
   }
   const config=pan123BackupConfig();if(!config.token)return {error:'尚未连接 123 云盘'};
+  if(!inMemoryBytes?.length)inMemoryBytes=await loadBackupBytes(record.id);
   try{
     const direct=await pan123DirectBackup(record,codec,config,inMemoryBytes,context||{});
     if(direct?.paused)return direct;
@@ -1790,7 +1810,7 @@ async function backupOriginalTo123ViaWorker(record,codec) {
   const config=pan123BackupConfig();if(!config.token)return {error:'尚未连接 123 云盘'};
   let stage='source-checksum';
   try {
-    if(!record.original_url)throw new Error('原包未存 R2，且浏览器直连不可用；请重新选择文件后备份到 123');
+    if(!record.original_url)throw new Error('原包未存 R2，浏览器直连也不可用；请在详情里点「重新选择原文件」，只补备份');
     let md5=record.original_md5;
     if(!md5){
       transferStage('为旧记录补齐备份校验',record.name||record.id);
@@ -1835,8 +1855,8 @@ async function runPan123Backups(records) {
         if(!result?.paused&&!result?.error)transferDone(record.name);
         return result;
       }finally{
-        // 成功才释放；失败/暂停保留内存字节，当前会话内可直接重试。
-        if(result?.ok)backupByteStash.delete(record.id);
+        // 成功才释放；失败/暂停保留内存与本机暂存字节，刷新后仍可直接重试。
+        if(result?.ok){backupByteStash.delete(record.id);await clearBackupBytes(record.id);}
       }
     });
     const paused=transferController.signal.aborted;
@@ -1880,12 +1900,44 @@ async function retryOnePan123Backup(theme, button) {
     if(result?.paused)operationMessage(status,'已暂停，原包仍保留');
     else if(result?.error)operationMessage(status,`备份失败：${result.error}`,true);
     else{
-      backupByteStash.delete(theme.id);
+      backupByteStash.delete(theme.id);await clearBackupBytes(theme.id);
       openThemeDialog(theme.id);
       operationMessage($('#themeDialogStatus'),`${providerLabel}备份成功`);
     }
   }catch(error){operationMessage(status,`备份失败：${error.message}`,true);}
   finally{button.disabled=false;button.textContent=label;setOperation('');}
+}
+// 原包字节已经释放的历史失败记录：让用户重新选一次原文件，按 MD5/文件名匹配回
+// 对应主题，只补备份，不再整批重新导入、也不需要删掉库里的记录。
+async function reselectBackupFiles(targets){
+  if(!targets?.length)return;
+  const input=$('#rebackupInput');if(!input)return;
+  const status=$('#pan123BackupStatus')||$('#themeDialogStatus');
+  input.value='';
+  const picked=await new Promise(resolve=>{
+    const onChange=()=>resolve(Array.from(input.files||[]));
+    input.addEventListener('change',onChange,{once:true});input.click();
+  });
+  if(!picked.length)return;
+  if(state.operation){operationMessage(status,'正在处理中，请等当前任务结束后再补选原文件',true);return;}
+  operationMessage(status,`正在核对 ${picked.length} 个原文件…`);
+  const codec=await browserCodec(),byMd5=new Map(),byName=new Map();
+  for(const file of picked){
+    const bytes=new Uint8Array(await file.arrayBuffer());
+    byMd5.set(await codec.md5Hex(bytes),{bytes,file});
+    byName.set(file.name,{bytes,file});
+  }
+  const matched=[];
+  for(const record of targets){
+    const md5=String(record.original_md5||'').toLowerCase();
+    const hit=byMd5.get(md5)||byName.get(String(record.source_name||''))||byName.get(String(record.name||''));
+    if(!hit)continue;
+    backupByteStash.set(record.id,hit.bytes);await stashBackupBytes(record.id,hit.bytes);
+    matched.push(record);
+  }
+  if(!matched.length){operationMessage(status,'这些文件与待补备份的原包不匹配（按 MD5 或文件名核对），库里没有任何改动',true);return;}
+  operationMessage(status,`已匹配 ${matched.length} 个原文件，正在备份到${backupProviderLabel()}…`);
+  await retryPan123Backups(matched);
 }
 // 123 的 /b/api 接口同样返回 Access-Control-Allow-Origin: *，浏览器可以用自己的
 // 网络出口直连。登录已经走直连了，但「测试连接」此前还绕回同步 Worker —— 请求从
@@ -3700,6 +3752,10 @@ function updateBulkControls() {
     const pendingSelected=state.themes.filter(item=>(selections.theme.has(item.id)||selections.theme.has(String(item.id)))&&pendingPan123Backup(item)).length;
     $("#bulkBackup123Theme").disabled=!!state.operation||!pendingSelected;
     $("#bulkBackup123Theme").textContent=`补备份（${pendingSelected}）`;
+    if($("#bulkReselectTheme")){
+      $("#bulkReselectTheme").disabled=!!state.operation||!pendingSelected;
+      $("#bulkReselectTheme").textContent=`补选原文件（${pendingSelected}）`;
+    }
   }
   $("#selectDuplicateImports").disabled=![...state.review,...state.pending].some(item=>item.duplicateKind)||!!state.operation;
   $("#removeSelectedImports").disabled=!selections.review.size||!!state.operation;
@@ -4485,7 +4541,7 @@ function openThemeDialog(id) {
   $('#themeDialogSub').textContent = author;
   $('#themeDialogBody').innerHTML = `<div class="theme-dialog-preview">${previewImage(preview.url, `${title} · ${previewKind(theme.preview_details)}`, '', theme.preview_details)}${preview.url ? '<p class="preview-hint">点击图片放大</p>' : ''}</div>
     <div class="theme-dialog-details">
-      <div class="theme-detail-status"><span class="badge ${savedToCloud(theme) ? 'is-good' : ''}">${escapeHtml(syncLabel(theme))}</span><span class="badge${savedBy ? ' is-good' : backupError ? ' is-bad' : ''}"${backupError ? ` title="${escapeHtml(backupError)}"` : ''}>${backup}</span></div>${backupError ? `<div class="backup-retry-note" role="alert"><p>${escapeHtml(backupError)}</p><div class="backup-retry-actions"><button class="secondary-button" type="button" data-retry-123="${escapeHtml(String(theme.id))}">${/同名|是否继续|duplicate/i.test(backupError) ? '继续补记' : '重试备份'}</button><button class="text-button" type="button" data-retry-all-123>批量补全部失败</button></div></div>` : ''}
+      <div class="theme-detail-status"><span class="badge ${savedToCloud(theme) ? 'is-good' : ''}">${escapeHtml(syncLabel(theme))}</span><span class="badge${savedBy ? ' is-good' : backupError ? ' is-bad' : ''}"${backupError ? ` title="${escapeHtml(backupError)}"` : ''}>${backup}</span></div>${backupError ? `<div class="backup-retry-note" role="alert"><p>${escapeHtml(backupError)}</p><div class="backup-retry-actions"><button class="secondary-button" type="button" data-retry-123="${escapeHtml(String(theme.id))}">${/同名|是否继续|duplicate/i.test(backupError) ? '继续补记' : '重试备份'}</button><button class="text-button" type="button" data-reselect-123="${escapeHtml(String(theme.id))}">重新选择原文件</button><button class="text-button" type="button" data-retry-all-123>批量补全部失败</button></div></div>` : ''}
       <div class="theme-size-summary">${original && compressed && original !== compressed ? `<span>${formatBytes(original)}</span><span aria-label="压缩为">→</span>` : ''}<strong>${compressed || original ? formatBytes(compressed || original) : '体积未记录'}</strong>${reduction ? `<span class="theme-size-saving">${reduction}</span>` : ''}</div>
       ${tags.length ? `<div class="theme-detail-tags">${tags.slice(0, 5).map(tag => `<span class="category-chip">${escapeHtml(tag)}</span>`).join('')}${tags.length > 5 ? `<span class="field-help">另 ${tags.length - 5} 项</span>` : ''}</div>` : ''}
       <div class="theme-dialog-actions">
@@ -4555,6 +4611,7 @@ function openThemeDialog(id) {
   });
   $("#themeDialogSync")?.addEventListener("click", () => { dialog.close(); syncTheme(theme.id); });
   $("#themeDialogBody [data-retry-123]")?.addEventListener("click", event => retryOnePan123Backup(theme, event.currentTarget));
+  $("#themeDialogBody [data-reselect-123]")?.addEventListener("click", () => reselectBackupFiles([theme]).catch(error => operationMessage($('#themeDialogStatus'), error.message, true)));
   $("#themeDialogBody [data-retry-all-123]")?.addEventListener("click", () => {
     $("#themeDialog")?.close();
     retryPan123Backups().catch(error => operationMessage($('#pan123BackupStatus'), error.message, true));
@@ -5942,7 +5999,7 @@ async function commitThemes(ids = [...selections.review]) {
             original_md5:checksums?.results?.[0]?.md5||"",original_123:null,original_123_error:"",original_baidu:null,original_baidu_error:""
           }, codec);
           // 原包不会写 R2：把入库时已在内存的原包字节暂存，紧随其后的网盘备份直接复用。
-          if(backupOriginals && raw?.byteLength) backupByteStash.set(record.id, raw);
+          if(backupOriginals && raw?.byteLength){ backupByteStash.set(record.id, raw); await stashBackupBytes(record.id, raw); }
           // 备份成功前不清除本地恢复副本，避免 123 失败时原包无处可取。
           if(!backupOriginals && item.file)await completeLocalFiles([item.file]);
           transferDone(name);
@@ -6983,11 +7040,13 @@ const localFileIds = new WeakMap();
 let transferDatabase, localTransferRows=[];
 function transferDB() {
   if(!transferDatabase)transferDatabase=new Promise((resolve,reject)=>{
-    const r=indexedDB.open('reeden-transfers-v1',2);
+    const r=indexedDB.open('reeden-transfers-v1',3);
     r.onupgradeneeded=()=>{
       const db=r.result;
       if(!db.objectStoreNames.contains('files'))db.createObjectStore('files',{keyPath:'id'});
       if(!db.objectStoreNames.contains('dirs'))db.createObjectStore('dirs');
+      // 备份失败后原包字节不能在刷新/重启后丢失，否则「重试备份」只能叫用户重新导入。
+      if(!db.objectStoreNames.contains('backups'))db.createObjectStore('backups',{keyPath:'id'});
     };
     r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);
   });
@@ -6995,6 +7054,23 @@ function transferDB() {
 }
 async function transferStore(mode,action,storeName='files') {
   const db=await transferDB();return new Promise((resolve,reject)=>{const tx=db.transaction(storeName,mode),request=action(tx.objectStore(storeName));let result; if(request)request.onsuccess=()=>{result=request.result;};tx.oncomplete=()=>resolve(result);tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error);});
+}
+// 网盘备份失败后把原包字节落到本机 IndexedDB：刷新页面、重启 App 后仍能重试，
+// 不再出现「字节已释放，请重新选择文件后备份」这种把用户赶去重导的提示。
+async function stashBackupBytes(id, bytes){
+  if(!id||!bytes?.byteLength)return;
+  try{await transferStore('readwrite',store=>store.put({id,bytes:new Uint8Array(bytes),at:Date.now()}),'backups');}catch{}
+}
+async function loadBackupBytes(id){
+  if(!id)return null;
+  try{const row=await transferStore('readonly',store=>store.get(id),'backups');return row?.bytes instanceof Uint8Array?row.bytes:(row?.bytes?.byteLength?new Uint8Array(row.bytes):null);}catch{return null;}
+}
+async function clearBackupBytes(id){
+  if(!id)return;
+  try{await transferStore('readwrite',store=>store.delete(id),'backups');}catch{}
+}
+async function backupBytesFor(record){
+  return backupByteStash.get(record.id)||await loadBackupBytes(record.id)||null;
 }
 const CLEANUP_DIRECTORIES_KEY='cleanup-directories';
 async function savedCleanupDirectories() {
@@ -7542,6 +7618,11 @@ $('#bulkBackup123Theme')?.addEventListener('click',()=>{
   const selected=state.themes.filter(item=>(selections.theme.has(item.id)||selections.theme.has(String(item.id)))&&pendingPan123Backup(item));
   if(!selected.length){toast('所选主题没有待补备份的原包');return;}
   retryPan123Backups(selected).catch(error=>operationMessage($('#pan123BackupStatus'),error.message,true));
+});
+$('#bulkReselectTheme')?.addEventListener('click',()=>{
+  const selected=state.themes.filter(item=>(selections.theme.has(item.id)||selections.theme.has(String(item.id)))&&pendingPan123Backup(item));
+  if(!selected.length){toast('所选主题没有待补备份的原包');return;}
+  reselectBackupFiles(selected).catch(error=>operationMessage($('#pan123BackupStatus'),error.message,true));
 });
 $("#localCleanupEnabled").checked = localCleanupEnabled();
 $("#localCleanupEnabled").addEventListener("change", event => {
