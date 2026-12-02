@@ -7925,9 +7925,23 @@ async function refreshBaiduStatus(quiet=false){
 let baiduAuthorizeUrl='';
 function syncBaiduAuthorizeLink(url){
   const link=$('#baiduAuthorizeLink');
-  if(!link||!url)return;
-  link.setAttribute('href',url);
-  link.hidden=false;
+  if(!url)return;
+  if(link){link.setAttribute('href',url);link.hidden=false;}
+  const field=$('#baiduAuthorizeUrl'),row=$('#baiduAuthorizeUrlRow');
+  if(field)field.value=url;
+  if(row)row.hidden=false;
+}
+async function copyBaiduAuthorizeLink(url){
+  const text=String(url||baiduAuthorizeUrl||'');
+  if(!text)return false;
+  syncBaiduAuthorizeLink(text);
+  try{await navigator.clipboard.writeText(text);return true;}catch{}
+  // 内嵌 webview 常常没有 navigator.clipboard，退回选中输入框再 execCommand。
+  try{
+    const field=$('#baiduAuthorizeUrl');
+    if(field){field.focus();field.select();field.setSelectionRange(0,text.length);return Boolean(document.execCommand&&document.execCommand('copy'));}
+  }catch{}
+  return false;
 }
 async function primeBaiduAuthorize(){
   if(baiduAuthorizeUrl)return baiduAuthorizeUrl;
@@ -7938,25 +7952,38 @@ async function primeBaiduAuthorize(){
 }
 function openBaiduAuthorize(){
   const output=$('#baiduBackupStatus');
+  // APK 的主 WebView 设计上就不允许离开本站（otherwise 整个壳变成浏览器），
+  // 所以这里不硬跳，直接把链接复制给用户拿到系统浏览器打开。
+  const inApp=Boolean(nativeAppBridge());
+  const withUrl=fn=>{
+    if(baiduAuthorizeUrl)return Promise.resolve().then(()=>fn(baiduAuthorizeUrl));
+    return baiduApi('/api/backup/baidu/authorize').then(data=>{
+      const url=String(data?.url||'');
+      if(!url)throw new Error('百度授权地址为空');
+      baiduAuthorizeUrl=url;syncBaiduAuthorizeLink(url);
+      return fn(url);
+    });
+  };
+  if(inApp){
+    withUrl(async url=>{
+      const copied=await copyBaiduAuthorizeLink(url);
+      operationMessage(output,copied
+        ?'已复制百度授权链接。App 内不能直接跳外部站点，请粘贴到手机浏览器打开，拿到授权码再回来填。'
+        :'App 内不能直接跳外部站点：请长按下面的授权链接复制，到手机浏览器打开后再回填授权码。');
+      if(copied)toast('授权链接已复制');
+    }).catch(error=>operationMessage(output,error.message,true));
+    return;
+  }
   // 手机浏览器和微信内置 webview 会拦掉「await 之后再 window.open」的弹窗：
   // 用户手势在这一刻就失效了，点了完全没反应。所以先在点击里同步占一个空窗口，
   // 拿到地址后再把那个窗口导航过去；窗口被拦就直接当前页跳转。
   let pending=null;
   try{pending=window.open('','_blank');}catch{pending=null;}
-  const go=url=>{
+  withUrl(url=>{
     baiduAuthorizeUrl=url;syncBaiduAuthorizeLink(url);
-    if(pending&&!pending.closed){try{pending.location.href=url;return true;}catch{}}
-    return false;
-  };
-  if(baiduAuthorizeUrl){
-    if(!go(baiduAuthorizeUrl))location.href=baiduAuthorizeUrl;
-    operationMessage(output,'已打开百度授权页面。登录并同意后，把页面显示的授权码粘贴到下方输入框。');
-    return;
-  }
-  baiduApi('/api/backup/baidu/authorize').then(data=>{
-    const url=String(data?.url||'');
-    if(!url)throw new Error('百度授权地址为空');
-    if(!go(url))location.href=url;
+    let opened=false;
+    if(pending&&!pending.closed){try{pending.location.href=url;opened=true;}catch{}}
+    if(!opened)location.href=url;
     operationMessage(output,'已打开百度授权页面。登录并同意后，把页面显示的授权码粘贴到下方输入框。');
   }).catch(error=>{
     try{if(pending&&!pending.closed)pending.close();}catch{}
@@ -7985,6 +8012,15 @@ $('#baiduBackupFolder').addEventListener('change',()=>{
   operationMessage($('#baiduBackupStatus'),'备份目录已保存。');
 });
 $('#baiduOpenAuthorize').addEventListener('click',()=>{try{openBaiduAuthorize();}catch(error){operationMessage($('#baiduBackupStatus'),error.message,true);}});
+$('#baiduCopyAuthorize').addEventListener('click',async()=>{
+  const output=$('#baiduBackupStatus');
+  try{
+    const url=await primeBaiduAuthorize();
+    const copied=await copyBaiduAuthorizeLink(url);
+    operationMessage(output,copied?'授权链接已复制，粘贴到手机浏览器打开即可。':'复制失败：请长按上面的授权链接手动复制。',!copied);
+    if(copied)toast('授权链接已复制');
+  }catch(error){operationMessage(output,error.message,true);}
+});
 $('#baiduCheckStatus').addEventListener('click',()=>{refreshBaiduStatus().catch(error=>operationMessage($('#baiduBackupStatus'),error.message,true));});
 $('#baiduConnect').addEventListener('click',()=>{connectBaiduBackup().catch(error=>operationMessage($('#baiduBackupStatus'),error.message,true));});
 $('#baiduDisconnect').addEventListener('click',()=>{disconnectBaiduBackup().catch(error=>operationMessage($('#baiduBackupStatus'),error.message,true));});
