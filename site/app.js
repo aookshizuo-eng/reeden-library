@@ -7917,16 +7917,51 @@ async function refreshBaiduStatus(quiet=false){
     try{localStorage.setItem(BAIDU_CONNECTED_KEY,data.connected?'on':'off');}catch{}
     refreshSettingsControls();
     if(!quiet)operationMessage(output,data.connected?`已连接百度网盘${data.name?` · ${data.name}`:''}，授权有效期至 ${new Date(data.expires_at).toLocaleDateString()}`:'尚未连接百度网盘，请先打开授权页面并回填授权码');
+    // 顺手把授权地址取回来，点按钮时才能在同一个手势里直接开窗（手机端不被拦）。
+    primeBaiduAuthorize().catch(()=>{});
     return data;
   }catch(error){if(!quiet)operationMessage(output,error.message,true);return null;}
 }
-async function openBaiduAuthorize(){
+let baiduAuthorizeUrl='';
+function syncBaiduAuthorizeLink(url){
+  const link=$('#baiduAuthorizeLink');
+  if(!link||!url)return;
+  link.setAttribute('href',url);
+  link.hidden=false;
+}
+async function primeBaiduAuthorize(){
+  if(baiduAuthorizeUrl)return baiduAuthorizeUrl;
+  const data=await baiduApi('/api/backup/baidu/authorize');
+  baiduAuthorizeUrl=String(data?.url||'');
+  syncBaiduAuthorizeLink(baiduAuthorizeUrl);
+  return baiduAuthorizeUrl;
+}
+function openBaiduAuthorize(){
   const output=$('#baiduBackupStatus');
-  try{
-    const data=await baiduApi('/api/backup/baidu/authorize');
-    window.open(data.url,'_blank','noopener,noreferrer');
+  // 手机浏览器和微信内置 webview 会拦掉「await 之后再 window.open」的弹窗：
+  // 用户手势在这一刻就失效了，点了完全没反应。所以先在点击里同步占一个空窗口，
+  // 拿到地址后再把那个窗口导航过去；窗口被拦就直接当前页跳转。
+  let pending=null;
+  try{pending=window.open('','_blank');}catch{pending=null;}
+  const go=url=>{
+    baiduAuthorizeUrl=url;syncBaiduAuthorizeLink(url);
+    if(pending&&!pending.closed){try{pending.location.href=url;return true;}catch{}}
+    return false;
+  };
+  if(baiduAuthorizeUrl){
+    if(!go(baiduAuthorizeUrl))location.href=baiduAuthorizeUrl;
     operationMessage(output,'已打开百度授权页面。登录并同意后，把页面显示的授权码粘贴到下方输入框。');
-  }catch(error){operationMessage(output,error.message,true);}
+    return;
+  }
+  baiduApi('/api/backup/baidu/authorize').then(data=>{
+    const url=String(data?.url||'');
+    if(!url)throw new Error('百度授权地址为空');
+    if(!go(url))location.href=url;
+    operationMessage(output,'已打开百度授权页面。登录并同意后，把页面显示的授权码粘贴到下方输入框。');
+  }).catch(error=>{
+    try{if(pending&&!pending.closed)pending.close();}catch{}
+    operationMessage(output,error.message,true);
+  });
 }
 async function connectBaiduBackup(){
   const output=$('#baiduBackupStatus'),code=$('#baiduAuthCode').value.trim();
@@ -7949,7 +7984,7 @@ $('#baiduBackupFolder').addEventListener('change',()=>{
   try{localStorage.setItem(BAIDU_FOLDER_STORAGE_KEY,$('#baiduBackupFolder').value.trim()||'Red-Garden-Backup');}catch{}
   operationMessage($('#baiduBackupStatus'),'备份目录已保存。');
 });
-$('#baiduOpenAuthorize').addEventListener('click',()=>{openBaiduAuthorize().catch(error=>operationMessage($('#baiduBackupStatus'),error.message,true));});
+$('#baiduOpenAuthorize').addEventListener('click',()=>{try{openBaiduAuthorize();}catch(error){operationMessage($('#baiduBackupStatus'),error.message,true);}});
 $('#baiduCheckStatus').addEventListener('click',()=>{refreshBaiduStatus().catch(error=>operationMessage($('#baiduBackupStatus'),error.message,true));});
 $('#baiduConnect').addEventListener('click',()=>{connectBaiduBackup().catch(error=>operationMessage($('#baiduBackupStatus'),error.message,true));});
 $('#baiduDisconnect').addEventListener('click',()=>{disconnectBaiduBackup().catch(error=>operationMessage($('#baiduBackupStatus'),error.message,true));});
