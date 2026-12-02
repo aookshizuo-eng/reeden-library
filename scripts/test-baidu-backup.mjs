@@ -29,6 +29,11 @@ async function mockFetch(url, options = {}) {
   }
   if (u.pathname.includes('/xpan/file')) {
     const method = u.searchParams.get('method') || body.method;
+    // 百度写接口只从查询串读 access_token；放表单体会被判 error 3。
+    if (method === 'precreate' || method === 'create' || method === 'filemanager') {
+      assert.ok(u.searchParams.get('access_token'), `${method} 的 access_token 必须在 URL 查询串`);
+      assert.ok(!('access_token' in body), `${method} 的 access_token 不能放进表单体`);
+    }
     if (method === 'list') {
       const dir = u.searchParams.get('dir') || body.dir || '';
       calls.push({kind: 'list', dir});
