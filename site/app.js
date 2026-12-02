@@ -1759,10 +1759,13 @@ async function backupOriginalToBaidu(record,codec,inMemoryBytes){
     bytes=new Uint8Array(await raw.arrayBuffer());
   }
   if(!bytes.length)throw new Error('原包为空');
-  const sha256=await codec.sha256Hex(bytes);
+  // 整包 SHA256 在入库预检时已算过（record.original_sha256），这里只用于回写记录，
+  // 直接复用，别对几十 MB 的原包再算一遍。分片 MD5 是上传必需的，仍需计算。
+  const sha256=String(record.original_sha256||'').toLowerCase()||await codec.sha256Hex(bytes);
   const chunkSize=4*1024*1024,parts=Math.max(1,Math.ceil(bytes.length/chunkSize));
+  // md5Hex 是同步纯计算（无 Promise），逐片算即可。
   const blocks=[];
-  for(let index=0;index<parts;index++)blocks.push(await codec.md5Hex(bytes.subarray(index*chunkSize,Math.min(bytes.length,(index+1)*chunkSize))));
+  for(let index=0;index<parts;index++)blocks.push(codec.md5Hex(bytes.subarray(index*chunkSize,Math.min(bytes.length,(index+1)*chunkSize))));
   transferStage('上传原包到百度网盘',record.name||record.id);
   const response=await transferFetch(apiUrl('/api/backup/baidu/upload'),{
     method:'POST',headers:requestHeaders({'Content-Type':'application/octet-stream','X-Baidu-Filename':encodeURIComponent(fileName),'X-Baidu-Size':String(bytes.length),'X-Baidu-MD5':md5,'X-Baidu-SHA256':sha256,'X-Baidu-Blocks':JSON.stringify(blocks),'X-Baidu-Folder':encodeURIComponent(baiduBackupFolder())}),body:bytes
