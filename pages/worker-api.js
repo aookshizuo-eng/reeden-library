@@ -823,6 +823,10 @@ function applyRecordPatch(target, kind, payload) {
     categories: normalizeAssetTags(payload.categories ?? record.categories).map(item => item.slice(0, 24)),
     ...(kind === "theme" && hasAutoCategories ? {auto_categories: normalizeAssetTags(payload.auto_categories).map(item => item.slice(0, 24))} : {}),
     ...(kind === "theme" && hasAutoCategory ? {auto_category: normalizeAssetClassification(payload.auto_category)} : {}),
+    // 修好的历史错误不能永远挂在记录上：允许前端把旧的失败提示清空，
+    // 只接受字符串并限长，避免有人借 PATCH 注入对象或超大文本。
+    ...(Object.hasOwn(payload, "original_baidu_error") ? {original_baidu_error: String(payload.original_baidu_error || "").slice(0, 500)} : {}),
+    ...(Object.hasOwn(payload, "original_123_error") ? {original_123_error: String(payload.original_123_error || "").slice(0, 500)} : {}),
     updated_at: new Date().toISOString(),
   };
   return updated;
