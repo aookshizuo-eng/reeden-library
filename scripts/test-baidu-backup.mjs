@@ -118,6 +118,8 @@ assert.equal(upload.data.fs_id, 'fs-123');
 assert.equal(calls.filter(item => item.kind === 'precreate').length, 1);
 assert.equal(calls.filter(item => item.kind === 'part').length, 2);
 assert.deepEqual(calls.filter(item => item.kind === 'part').map(item => item.partseq), [0, 1]);
+// autoinit=1 会自动建整条目录链，逐级 mkdir 是每文件 2.4 秒的纯浪费。
+assert.equal(calls.filter(item => item.kind === 'mkdir').length, 0, '上传原包不应逐级 mkdir（百度 autoinit 自动建目录）');
 const create = calls.find(item => item.kind === 'create');
 assert.deepEqual(create.blocks, [md5(payload.subarray(0, chunkSize)), md5(payload.subarray(chunkSize))]);
 // rtype=2：同名但分片不同时由网盘自动改名，绝不覆盖已有原包。
