@@ -66,6 +66,7 @@ export function LibraryBulk({kind}) {
     {kind==='theme'&&<Button variant="outline" id="bulkCategoryTheme" disabled>修改类别</Button>}
     {kind==='theme'&&<Button variant="outline" id="bulkAuthorTheme" disabled>修改作者</Button>}
     {kind==='theme'&&<Button variant="outline" id="bulkBackup123Theme" disabled>补备份（0）</Button>}
+    {kind==='theme'&&<Button variant="outline" id="bulkReselectTheme" disabled>补选原文件（0）</Button>}
     <Button variant="outline" data-bulk-tags={kind}>批量标签</Button><Button variant="destructive" id={`deleteSelected${capital}`} disabled>删除所选</Button><Button variant="ghost" data-clear-selection={kind} hidden>清空已选</Button>
     <span className="catalog-selection-hint" id={`${kind}SelectionHint`} role="status" hidden>点击卡片选择，点右上角查看详情。</span><span className="bulk-status" id={`${kind}BatchStatus`} role="status"></span>
   </div>;
