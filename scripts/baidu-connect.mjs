@@ -65,7 +65,7 @@ async function jsonOf(response, label) {
   try { data = JSON.parse(text); } catch { throw new Error(`${label} 返回非 JSON：${text.slice(0, 160)}`); }
   const errno = Number(data.errno ?? data.error_code ?? 0);
   if (!response.ok || errno !== 0) {
-    if (errno === 3) throw new Error(`${label} 被百度拒绝（error 3 Unsupported open api）：应用没有「网盘上传」权限，只读接口可用、写入不可用。需在百度网盘开放平台完成应用上线并开通上传权限。`);
+    if (errno === 3) throw new Error(`${label} 被百度拒绝（error 3 Unsupported open api）：接口不支持或 access_token 放错位置（百度写接口只认 URL 查询参数）。`);
     throw new Error(`${label} 失败（${errno || response.status}）：${String(data.error_msg || data.error_description || data.error || "").slice(0, 200)}`);
   }
   return data;
@@ -108,8 +108,10 @@ async function ensureDir(dir, token) {
   let current = "";
   for (const segment of segments) {
     current += `/${segment}`;
-    const body = new URLSearchParams({method: "create", access_token: token, path: current, isdir: "1", size: "0", block_list: "[]", rtype: "1"});
-    try { await jsonOf(await fetch(FILE_API, {method: "POST", headers: {"User-Agent": "pan.baidu.com", "Content-Type": "application/x-www-form-urlencoded"}, body}), `创建目录 ${current}`); }
+    // access_token 必须走 URL 查询串，放进表单体百度会回 error 3（Unsupported open api）。
+    const query = new URLSearchParams({method: "create", access_token: token});
+    const body = new URLSearchParams({path: current, isdir: "1", size: "0", block_list: "[]", rtype: "1"});
+    try { await jsonOf(await fetch(`${FILE_API}?${query}`, {method: "POST", headers: {"User-Agent": "pan.baidu.com", "Content-Type": "application/x-www-form-urlencoded"}, body}), `创建目录 ${current}`); }
     catch (error) { if (/error 3/.test(error.message)) throw error; await listDir(current, token); }
   }
 }
@@ -119,8 +121,9 @@ async function selfTest(remoteDir, token) {
   const name = `_selftest-${Date.now()}.red`;
   const remotePath = `${remoteDir}/${name}`;
   const block = md5(bytes);
-  const pre = await jsonOf(await fetch(FILE_API, {method: "POST", headers: {"User-Agent": "pan.baidu.com", "Content-Type": "application/x-www-form-urlencoded"},
-    body: new URLSearchParams({method: "precreate", access_token: token, path: remotePath, size: String(bytes.length), isdir: "0",
+  const preQuery = new URLSearchParams({method: "precreate", access_token: token});
+  const pre = await jsonOf(await fetch(`${FILE_API}?${preQuery}`, {method: "POST", headers: {"User-Agent": "pan.baidu.com", "Content-Type": "application/x-www-form-urlencoded"},
+    body: new URLSearchParams({path: remotePath, size: String(bytes.length), isdir: "0",
       block_list: JSON.stringify([block]), rtype: "2", autoinit: "1"})}), "预上传");
   const uploadid = String(pre.uploadid || "");
   if (!uploadid) throw new Error("预上传未返回 uploadid");
@@ -128,14 +131,16 @@ async function selfTest(remoteDir, token) {
   form.set("file", new Blob([bytes], {type: "application/octet-stream"}), name);
   const query = new URLSearchParams({method: "upload", access_token: token, type: "tmpfile", path: remotePath, uploadid, partseq: "0"});
   await jsonOf(await fetch(`${UPLOAD_API}?${query}`, {method: "POST", headers: {"User-Agent": "pan.baidu.com"}, body: form}), "分片上传");
-  const created = await jsonOf(await fetch(FILE_API, {method: "POST", headers: {"User-Agent": "pan.baidu.com", "Content-Type": "application/x-www-form-urlencoded"},
-    body: new URLSearchParams({method: "create", access_token: token, path: remotePath, size: String(bytes.length), isdir: "0",
+  const createQuery = new URLSearchParams({method: "create", access_token: token});
+  const created = await jsonOf(await fetch(`${FILE_API}?${createQuery}`, {method: "POST", headers: {"User-Agent": "pan.baidu.com", "Content-Type": "application/x-www-form-urlencoded"},
+    body: new URLSearchParams({path: remotePath, size: String(bytes.length), isdir: "0",
       block_list: JSON.stringify([block]), uploadid, rtype: "2", mode: "3"})}), "创建文件");
   // 自检文件立刻删掉，不在你的网盘留垃圾；删不掉就如实报告。
   let cleaned = false;
   try {
-    await jsonOf(await fetch(`${FILE_API}?method=delete&async=0`, {method: "POST", headers: {"User-Agent": "pan.baidu.com", "Content-Type": "application/x-www-form-urlencoded"},
-      body: new URLSearchParams({access_token: token, filelist: JSON.stringify([String(created.path || remotePath)])})}), "删除自检文件");
+    const deleteQuery = new URLSearchParams({method: "filemanager", opera: "delete", access_token: token});
+    await jsonOf(await fetch(`${FILE_API}?${deleteQuery}`, {method: "POST", headers: {"User-Agent": "pan.baidu.com", "Content-Type": "application/x-www-form-urlencoded"},
+      body: new URLSearchParams({async: "0", ondup: "fail", filelist: JSON.stringify([String(created.path || remotePath)])})}), "删除自检文件");
     cleaned = true;
   } catch {}
   return {path: String(created.path || remotePath), fs_id: String(created.fs_id || ""), bytes: bytes.length, cleaned};
