@@ -84,7 +84,7 @@ for (const file of ["app.js", "free_codec.js", "free_codec_worker.js", "omggif.j
   const result = spawnSync(process.execPath, ["--check", path.join(source, file)], {encoding: "utf8"});
   if (result.status !== 0) errors.push(`${file} 语法检查失败：${(result.stderr || result.stdout).trim()}`);
 }
-for (const script of ["scripts/remote-import.mjs", "scripts/test-baidu-backup-retry.mjs"]) {
+for (const script of ["scripts/remote-import.mjs", "scripts/test-baidu-backup-retry.mjs", "scripts/test-baidu-reuse-check.mjs"]) {
   const result = spawnSync(process.execPath, ["--check", path.join(root, script)], {encoding: "utf8"});
   if (result.status !== 0) errors.push(`${script} 语法检查失败：${(result.stderr || result.stdout).trim()}`);
 }
