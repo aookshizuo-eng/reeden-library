@@ -1545,32 +1545,10 @@ async function baiduRemoteDir(env, request, accessToken, fetchImpl) {
   if (/[\/\\]/.test(folder)) throw problem(400, "备份目录不能包含斜杠");
   return `/apps/${appName}/${folder}`;
 }
-// 备份子目录不会自动存在。同一 isolate 里同一目录只创建一次，避免每传一个
-// 原包都多打一次创建请求；目录已存在时百度会报错，用一次 list 证明它可读即可。
-const baiduReadyDirs = new Set();
-async function baiduEnsureDir(dir, accessToken, fetchImpl) {
-  if (baiduReadyDirs.has(dir)) return;
-  // 逐级建：/apps/<应用名> 可能还没被百度创建过（应用首次写入前不存在），
-  // 直接建 /apps/<应用名>/<备份目录> 会报 -9 目录不存在。
-  const segments = String(dir).split("/").filter(Boolean);
-  let current = "";
-  for (const segment of segments) {
-    current += `/${segment}`;
-    if (baiduReadyDirs.has(current)) continue;
-    try {
-      // 百度的写接口只从 URL 查询串读 access_token；塞进表单体会被误判成 error 3。
-      const createQuery = new URLSearchParams({method: "create", access_token: accessToken});
-      await baiduResponseJson(await baiduFetch(`${BAIDU_FILE_API}?${createQuery}`, {method: "POST", headers: {"User-Agent": "pan.baidu.com", "Content-Type": "application/x-www-form-urlencoded"},
-        body: baiduForm({path: current, isdir: "1", size: "0", block_list: "[]", rtype: "1"})}, fetchImpl), "百度创建备份目录");
-    } catch (error) {
-      // 目录已存在（31061）属正常；其它错误先确认目录真能列出来，列不出来就如实抛出。
-      if (Number(error?.status) === 403) throw error;
-      await baiduListPage(current, 0, accessToken, fetchImpl);
-    }
-    baiduReadyDirs.add(current);
-  }
-  baiduReadyDirs.add(dir);
-}
+// 百度 precreate 带 autoinit=1，create 文件时会自动把整条目录链建出来。
+// 实测逐级 mkdir 是纯浪费：每传一个原包多打 6 次请求、约 2.4 秒（每次 RTT 200~450ms）。
+// 保留这个空实现只为兼容调用点，首次连接脚本（baidu-connect.mjs）仍会主动建正式目录。
+async function baiduEnsureDir() {}
 // 百度目录接口每页最多 1000 条；库里有两千多个原包，只查第一页会在恢复时
 // 漏判已上传文件并重复上传。这里按 start 游标翻页，命中即停。
 async function baiduListPage(dir, start, accessToken, fetchImpl) {
@@ -1582,7 +1560,13 @@ async function baiduFindFile(dir, name, accessToken, fetchImpl) {
   const path = `${dir}/${name}`;
   let start = 0;
   for (let page = 0; page < 10; page++) {
-    const data = await baiduListPage(dir, start, accessToken, fetchImpl);
+    let data;
+    try { data = await baiduListPage(dir, start, accessToken, fetchImpl); }
+    catch (error) {
+      // 目录还没建（首次备份）时百度回 -9/31066，等价于「没有命中」，不是错误。
+      if (/-9|31066|31063|不存在/.test(error?.message || "")) return null;
+      throw error;
+    }
     const list = await baiduPageItems(data);
     const hit = list.find(item => item && (String(item.path) === path || String(item.server_filename) === name && Number(item.isdir) === 0));
     if (hit) return hit;
