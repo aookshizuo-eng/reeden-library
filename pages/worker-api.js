@@ -1461,8 +1461,10 @@ const BAIDU_TOKEN_API = "https://openapi.baidu.com/oauth/2.0/token";
 const BAIDU_AUTHORIZE_API = "https://openapi.baidu.com/oauth/2.0/authorize";
 const BAIDU_BLOCK_SIZE = 4 * 1024 * 1024;
 function baiduConfig(env) {
-  const appKey = String(env.BAIDU_APP_KEY || "").trim();
-  const secretKey = String(env.BAIDU_SECRET_KEY || "").trim();
+  // 百度个人应用只给网盘读权限，上传要企业资质。优先用「已经具备上传权限的客户端参数」
+  // （OpenList 等开源工具公开的 OOB 参数，存为 secret），原应用凭据保留为可回退配置。
+  const appKey = String(env.BAIDU_UPLOAD_APP_KEY || env.BAIDU_APP_KEY || "").trim();
+  const secretKey = String(env.BAIDU_UPLOAD_APP_SECRET || env.BAIDU_SECRET_KEY || "").trim();
   const appName = String(env.BAIDU_APP_NAME || "").trim();
   // 应用名不再是必填项：没配时用授权后的令牌列 /apps 自动认领目录，
   // 少一个必须去控制台抄的字段，也避免抄错大小写导致 403。
@@ -1486,9 +1488,9 @@ async function baiduResponseJson(response, label) {
   try { data = JSON.parse(text); } catch { throw problem(502, `${label} 返回非 JSON：${text.slice(0, 160)}`); }
   const errno = Number(data.errno ?? data.error_code ?? 0);
   if (!response.ok || errno !== 0) {
-    // 3 = Unsupported open api：应用还没开通「网盘上传」权限（读接口不受影响），
-    // 用户看到的必须是「去开放平台开通」，而不是一句看不懂的英文。
-    if (errno === 3) throw problem(403, `${label}被百度拒绝（error 3 Unsupported open api）：这个应用的「网盘上传」权限还没开通。只读接口可以正常用，写入必须先在百度网盘开放平台完成应用上线/开通上传权限。`);
+    // 3 = Unsupported open api：实测最常见原因是 access_token 放进了表单体，
+    // 百度写接口只从 URL 查询串读取；给出可定位的中文提示。
+    if (errno === 3) throw problem(403, `${label}被百度拒绝（error 3 Unsupported open api）：接口不支持或 access_token 放错了位置（百度写接口只认 URL 查询参数）。`);
     if (errno === -9 || errno === 31066 || errno === 31063) throw problem(404, `${label}失败：网盘目录不存在（${errno}）`);
     throw problem(502, `${label}失败（${errno || response.status}）：${String(data.error_msg || data.error_description || data.error || "").slice(0, 300)}`);
   }
@@ -1552,8 +1554,10 @@ async function baiduEnsureDir(dir, accessToken, fetchImpl) {
     current += `/${segment}`;
     if (baiduReadyDirs.has(current)) continue;
     try {
-      await baiduResponseJson(await baiduFetch(BAIDU_FILE_API, {method: "POST", headers: {"User-Agent": "pan.baidu.com", "Content-Type": "application/x-www-form-urlencoded"},
-        body: baiduForm({method: "create", access_token: accessToken, path: current, isdir: "1", size: "0", block_list: "[]", rtype: "1"})}, fetchImpl), "百度创建备份目录");
+      // 百度的写接口只从 URL 查询串读 access_token；塞进表单体会被误判成 error 3。
+      const createQuery = new URLSearchParams({method: "create", access_token: accessToken});
+      await baiduResponseJson(await baiduFetch(`${BAIDU_FILE_API}?${createQuery}`, {method: "POST", headers: {"User-Agent": "pan.baidu.com", "Content-Type": "application/x-www-form-urlencoded"},
+        body: baiduForm({path: current, isdir: "1", size: "0", block_list: "[]", rtype: "1"})}, fetchImpl), "百度创建备份目录");
     } catch (error) {
       // 目录已存在（31061）属正常；其它错误先确认目录真能列出来，列不出来就如实抛出。
       if (Number(error?.status) === 403) throw error;
@@ -1710,17 +1714,17 @@ async function baiduRoutes(request, env, url, fetchImpl) {
     if (found && Number(found.size) === size) {
       return json({ok: true, provider: "baidu", key: remotePath, path: remotePath, fs_id: String(found.fs_id || ""), bytes: size, sha256, reused: true, verified: true}, 200, request, env);
     }
-    const precreateFields = {method: "precreate", access_token: accessToken, path: remotePath, size: String(size), isdir: "0",
-      block_list: JSON.stringify(blocks), rtype: "2", autoinit: "1", content_md5: md5, local_ctime: Math.floor(Date.now() / 1000), local_mtime: Math.floor(Date.now() / 1000)};
+    const precreateFields = {path: remotePath, size: String(size), isdir: "0",
+      block_list: JSON.stringify(blocks), rtype: "2", autoinit: "1", "content-md5": md5, local_ctime: Math.floor(Date.now() / 1000), local_mtime: Math.floor(Date.now() / 1000)};
+    const precreateUrl = token => `${BAIDU_FILE_API}?${new URLSearchParams({method: "precreate", access_token: token})}`;
     let precreate;
     try {
-      precreate = await baiduResponseJson(await baiduFetch(BAIDU_FILE_API, {method: "POST", headers: {"User-Agent": "pan.baidu.com", "Content-Type": "application/x-www-form-urlencoded"}, body: baiduForm(precreateFields)}, fetchImpl), "百度预上传");
+      precreate = await baiduResponseJson(await baiduFetch(precreateUrl(accessToken), {method: "POST", headers: {"User-Agent": "pan.baidu.com", "Content-Type": "application/x-www-form-urlencoded"}, body: baiduForm(precreateFields)}, fetchImpl), "百度预上传");
     } catch (error) {
       // 令牌在长批次中途过期时，上游会回 401/31034；刷新一次再试，避免整批误停。
       if (!/401|31034|过期|expired/i.test(error.message)) throw error;
       accessToken = await baiduAccessToken(env, fetchImpl, true);
-      precreateFields.access_token = accessToken;
-      precreate = await baiduResponseJson(await baiduFetch(BAIDU_FILE_API, {method: "POST", headers: {"User-Agent": "pan.baidu.com", "Content-Type": "application/x-www-form-urlencoded"}, body: baiduForm(precreateFields)}, fetchImpl), "百度预上传");
+      precreate = await baiduResponseJson(await baiduFetch(precreateUrl(accessToken), {method: "POST", headers: {"User-Agent": "pan.baidu.com", "Content-Type": "application/x-www-form-urlencoded"}, body: baiduForm(precreateFields)}, fetchImpl), "百度预上传");
     }
     const uploadid = String(precreate.uploadid || "");
     if (!uploadid) throw problem(502, "百度预上传未返回 uploadid");
@@ -1734,9 +1738,10 @@ async function baiduRoutes(request, env, url, fetchImpl) {
         if (uploaded.md5) uploadedMd5[index] = String(uploaded.md5);
       }
     }
-    const createFields = {method: "create", access_token: accessToken, path: remotePath, size: String(size), isdir: "0",
+    const createFields = {path: remotePath, size: String(size), isdir: "0",
       block_list: JSON.stringify(uploadedMd5), uploadid, rtype: "2", local_ctime: Math.floor(Date.now() / 1000), local_mtime: Math.floor(Date.now() / 1000), mode: "3"};
-    const created = await baiduResponseJson(await baiduFetch(BAIDU_FILE_API, {method: "POST", headers: {"User-Agent": "pan.baidu.com", "Content-Type": "application/x-www-form-urlencoded"}, body: baiduForm(createFields)}, fetchImpl), "百度创建文件");
+    const createQuery = new URLSearchParams({method: "create", access_token: accessToken});
+    const created = await baiduResponseJson(await baiduFetch(`${BAIDU_FILE_API}?${createQuery}`, {method: "POST", headers: {"User-Agent": "pan.baidu.com", "Content-Type": "application/x-www-form-urlencoded"}, body: baiduForm(createFields)}, fetchImpl), "百度创建文件");
     return json({ok: true, provider: "baidu", key: String(created.path || remotePath), path: String(created.path || remotePath), fs_id: String(created.fs_id || ""), bytes: size, sha256, reused: false, verified: Boolean(created.fs_id)}, 200, request, env);
   }
   if (path === "/api/backup/baidu/result" && method === "POST") {
