@@ -200,8 +200,9 @@ export default function Shell() {
                 <div className="settings-fields" id="baiduBackupControls">
                   <label>备份目录<Input id="baiduBackupFolder" spellCheck="false" defaultValue="Red-Garden-Backup" /></label>
                   <p className="field-help">实际位置为 /apps/应用名/备份目录/，这是百度开放平台规定的固定路径。</p>
-                  <div className="form-actions"><Button id="baiduOpenAuthorize" variant="outline">打开授权页面</Button><a id="baiduAuthorizeLink" className="plain-link" href="#" target="_blank" rel="noopener noreferrer" hidden>授权链接打不开？点这里</a><Button id="baiduCheckStatus" variant="outline">检查连接</Button><Button id="baiduDisconnect" variant="ghost">断开</Button></div>
-                  <p className="field-help">手机端点按钮没反应时，用上面那个文字链接直接打开；授权码只在页面显示一次。</p>
+                  <div className="form-actions"><Button id="baiduOpenAuthorize" variant="outline">打开授权页面</Button><Button id="baiduCopyAuthorize" variant="ghost">复制授权链接</Button><a id="baiduAuthorizeLink" className="plain-link" href="#" target="_blank" rel="noopener noreferrer" hidden>授权链接打不开？点这里</a><Button id="baiduCheckStatus" variant="outline">检查连接</Button><Button id="baiduDisconnect" variant="ghost">断开</Button></div>
+                  <label id="baiduAuthorizeUrlRow" hidden>授权链接<Input id="baiduAuthorizeUrl" readOnly spellCheck="false" onFocus={event=>event.target.select()} /></label>
+                  <p className="field-help">App 内页面不允许跳外部站点：点「复制授权链接」粘贴到手机浏览器打开；授权码只在页面显示一次。</p>
                   <label>授权码<Input id="baiduAuthCode" spellCheck="false" autoComplete="off" placeholder="授权页面显示的 code，粘贴到这里" /></label>
                   <div className="form-actions"><Button id="baiduConnect" variant="outline">连接百度网盘</Button></div>
                   <p className="operation-status" id="baiduBackupStatus" role="status"></p>
