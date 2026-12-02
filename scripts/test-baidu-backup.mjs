@@ -176,4 +176,11 @@ assert.equal(appCache.appName, 'RedGarden');
 const appsListCalls = calls.filter(item => item.kind === 'list' && item.dir === '/apps').length;
 assert.equal(appsListCalls, 1, '应用目录只应自动识别一次，之后走 R2 缓存');
 
+// Pages 入口曾把 ExecutionContext 当第三个参数传给 handle，导致每个百度请求
+// 都报 "fetchImpl is not a function"；入口必须兜底成全局 fetch。
+const ctxLike = {waitUntil() {}, passThroughOnException() {}};
+const ctxResponse = await handle(new Request(origin + '/api/backup/baidu/status', {headers: {Origin: origin}}), env, ctxLike);
+assert.notEqual(ctxResponse.status, 500);
+assert.ok(!(await ctxResponse.text()).includes('fetchImpl is not a function'));
+
 console.log('PASS: 百度网盘 OAuth、分片上传、幂等补记、令牌刷新、应用目录自动识别与结果写回全部通过。');
