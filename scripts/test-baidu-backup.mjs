@@ -131,6 +131,27 @@ assert.equal(result.status, 200, result.text);
 assert.equal(result.data.item.original_baidu.key, '/apps/RedGarden/Red-Garden-Backup/百度备份测试.red');
 assert.equal(result.data.item.original_baidu_error, '');
 
+// 回归：并发批次里记录版本变化（原包从 R2 迁到网盘，original_url 由非空变空）。
+// 旧写回要求 current.original_url === source.original_url，直接返回 409，明明上传
+// 成功却让主题变回「未备份」。现在只按稳定 kind+id 定位，必须仍能写回。
+const changed = JSON.parse(JSON.stringify(result.data.item));
+changed.original_url = ''; // 模拟记录已被别的写操作更新
+changed.updated_at = new Date(Date.now() + 5000).toISOString();
+const indexKey = 'system/library-v1.json';
+const library = JSON.parse(await (await bucket.get(indexKey)).text());
+const at = library.records.findIndex(row => row.id === 'theme-baidu-test');
+assert.ok(at >= 0, '库里应能找到刚备份的主题');
+library.records[at] = changed;
+await bucket.put(indexKey, JSON.stringify(library));
+const raced = await call('/api/backup/baidu/result', {method: 'POST', body: JSON.stringify({theme_id: 'theme-baidu-test', md5: md5(payload), result: upload.data})});
+assert.equal(raced.status, 200, '记录版本变化不应让备份写回失败：' + raced.text);
+assert.equal(raced.data.item.original_baidu.key, '/apps/RedGarden/Red-Garden-Backup/百度备份测试.red');
+// 补记/重试（result 为空）时也不能抹掉已备份的 key。
+const retryWrite = await call('/api/backup/baidu/result', {method: 'POST', body: JSON.stringify({theme_id: 'theme-baidu-test', md5: md5(payload), error: '延迟补记'})});
+assert.equal(retryWrite.status, 200);
+assert.equal(retryWrite.data.item.original_baidu.key, '/apps/RedGarden/Red-Garden-Backup/百度备份测试.red', '补记不得抹掉已写入的备份 key');
+assert.equal(retryWrite.data.item.original_baidu_error, '');
+
 // 恢复场景：本地字节丢失，目录里已有文件 → 直接幂等补记，不再 precreate/PUT。
 const resumed = await call('/api/backup/baidu/upload', {method: 'POST', body: payload, headers: {
   'Content-Type': 'application/octet-stream',

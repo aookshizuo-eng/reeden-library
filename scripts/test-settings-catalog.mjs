@@ -50,12 +50,12 @@ try{
     await p.locator('#syncTokenInput').fill('test-token');await p.locator('#saveApiBase').click();await p.waitForFunction(()=>document.querySelector('#apiBaseStatus').textContent.includes('已连接共享库')&&!document.querySelector('#saveApiBase').disabled);
     assert.ok(libraryCalls-before<=1);await p.locator('#connectionDetails > summary').click();
     await p.locator('#maintenanceDetails > summary').click();const refreshBefore=libraryCalls,listBefore=bucket.lists;await p.locator('#pullStorage').click();await p.waitForFunction(()=>document.querySelector('#storageOperation').textContent.includes('已刷新')&&!document.querySelector('#pullStorage').disabled);assert.equal(libraryCalls-refreshBefore,1);assert.equal(bucket.lists,listBefore,'refresh reads the index without listing all R2 objects');await p.locator('#maintenanceDetails > summary').click();
-    await p.locator('#settingsBackup123Enabled').check();assert.equal(await p.locator('#backupTo123').isChecked(),true);assert.equal(await p.locator('#pan123BackupControls').isVisible(),true);
-    await p.locator('#pan123BrowserLoginMethods > details > summary').click();await p.locator('#pan123TokenDetails > summary').click();await p.locator('#pan123BackupToken').fill('Bearer settings-fixture-token');await p.locator('#pan123BackupFolder').fill('My-RED-Backup');await p.locator('#pan123BackupFolder').blur();
-    assert.equal(await p.evaluate(()=>localStorage.getItem('reeden-pan123-token')),'settings-fixture-token');
-    assert.equal(await p.locator('#verifyPan123Write').isVisible(),false,'side-effectful checks are disclosed separately');
-    await p.locator('#settingsBackup123Enabled').uncheck();assert.equal(await p.locator('#backupTo123').isChecked(),false);assert.equal(await p.evaluate(()=>localStorage.getItem('reeden-pan123-token')),'settings-fixture-token');
-    console.log('PASS: one explicit connection save; 123 folder/token auto-save; shared backup switch; advanced checks collapsed.');
+    // 原包备份统一走百度：123 备份面板（含手机端）必须下掉，备份开关仍可用。
+    assert.equal(await p.locator('#pan123Settings').isVisible(),false,'123 backup panel must be hidden on every device');
+    assert.equal(await p.locator('#settingsBaiduToggleRow').isVisible(),true,'baidu backup switch must be visible');
+    await p.evaluate(()=>{const el=document.querySelector('#backupTo123');if(!el.checked)el.click();});
+    assert.equal(await p.locator('#backupTo123').isChecked(),true);
+    console.log('PASS: one explicit connection save; 123 backup panel hidden; baidu backup switch visible.');
 
     // Real encryption, device links, wrong-password protection, and import on a fresh device.
     await p.locator('#deviceTransferDetails > summary').click();await p.locator('[name=passphrase]').fill('device-test-passphrase');await p.locator('#deviceTransferForm button[value=link]').click();await p.waitForFunction(()=>!document.querySelector('#deviceLinkLabel').hidden);

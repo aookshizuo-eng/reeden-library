@@ -1583,14 +1583,20 @@ function baiduForm(fields) {
 async function baiduSaveResult(env, source, result, error, md5) {
   if (!source) return null;
   return mutateLibraryIndex(env, async data => {
-    const current = data.records.find(item => item.kind === "theme" && item.id === source.id);
-    if (!current || current.original_url !== source.original_url) return null;
-    const updated = {...current, original_md5: md5, original_baidu: result || current.original_baidu || null,
-      original_baidu_error: result || current.original_baidu?.key ? "" : error || "", updated_at: new Date().toISOString()};
+    // 只按稳定的 kind+id 定位当前版本。旧实现还要求 original_url 与写回前读到的
+    // source 完全一致：并发批次里记录被别的写操作换过版本（或原包从 R2 迁到网盘），
+    // 这里就返回 null → 前端拿到 409「记录已变更」→ 明明上传成功却显示未备份。
+    const index = data.records.findIndex(item => item.kind === "theme" && String(item.id) === String(source.id));
+    if (index < 0) return null;
+    const current = data.records[index];
+    // 已经备份成功时，任何补记/重试都不能把已写入的 key 抹掉。
+    const saved = result && result.ok ? result : current.original_baidu?.key ? current.original_baidu : null;
+    const updated = {...current, original_md5: md5 || current.original_md5 || "", original_baidu: saved,
+      original_baidu_error: saved ? "" : error || "", updated_at: new Date().toISOString()};
     delete updated.record_sha256;
     const bytes = new TextEncoder().encode(JSON.stringify(updated)), sha = await digestHex(bytes);
     await env.ASSETS.put("records/" + sha + ".json", bytes, {httpMetadata: {contentType: "application/json"}});
-    updated.record_sha256 = sha; data.records[data.records.indexOf(current)] = updated; return updated;
+    updated.record_sha256 = sha; data.records[index] = updated; return updated;
   });
 }
 function baiduWriteRoute(request, env, label) {

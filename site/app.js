@@ -1460,12 +1460,10 @@ const BACKUP_PROVIDER_KEY = "reeden-backup-provider";
 const BAIDU_FOLDER_STORAGE_KEY = "reeden-baidu-folder";
 const BAIDU_CONNECTED_KEY = "reeden-baidu-connected";
 function backupProvider(){
-  try{
-    const saved=localStorage.getItem(BACKUP_PROVIDER_KEY);
-    if(saved==='baidu'||saved==='123pan')return saved;
-    // 老用户没有 provider 设置：连着 123 就继续用 123，否则默认百度。
-    return localStorage.getItem(BAIDU_CONNECTED_KEY)==='on'?'baidu':(localStorage.getItem(PAN123_TOKEN_STORAGE_KEY)?'123pan':'baidu');
-  }catch{return 'baidu';}
+  // 原包备份统一走百度：123 已不再允许第三方上传，手机端老设备残留的会话 Token
+  // 绝不能把备份口切回失效的 123——这正是「手机上还在沿用 123 备份」的根因。
+  // 存量 original_123 记录仍按「已备份」显示，只是不再产生新的 123 备份。
+  return 'baidu';
 }
 function backupProviderLabel(){return backupProvider()==='baidu'?'百度网盘':'123 云盘';}
 function baiduBackupFolder(){try{return localStorage.getItem(BAIDU_FOLDER_STORAGE_KEY)||'Red-Garden-Backup';}catch{return 'Red-Garden-Backup';}}
@@ -1779,11 +1777,18 @@ async function backupOriginalToBaidu(record,codec,inMemoryBytes){
 }
 async function backupOriginalTo123(record,codec,inMemoryBytes,context){
   if(backupProvider()==='baidu'){
-    if(!baiduBackupConnected()&&!await ensureBackupConnection())return {error:'请先连接百度网盘'};
-    try{return await backupOriginalToBaidu(record,codec,inMemoryBytes);}
+    try{
+      // 连接探测也可能抛错；必须和上传一起兜住，否则一条抛错会让整批 Promise.all
+      // 直接 reject，后面的原包全部不备份——表现为「传到最后一个莫名失败」。
+      if(!baiduBackupConnected()&&!await ensureBackupConnection())return {error:'请先连接百度网盘'};
+      return await backupOriginalToBaidu(record,codec,inMemoryBytes);
+    }
     catch(error){
       if(transferController?.signal.aborted)return {paused:true};
-      if(error instanceof Pan123SyncPending)return {ok:true,syncPending:true,note:error.message};
+      // 网盘已上传成功、只是写回没成功：绝不能当 ok，否则调用方会清掉原包字节，
+      // 下次重试既查不到本地字节、记录又是「未备份」，用户只能被迫重新导入。
+      // 保留字节等下次 flushPan123PendingResults 补记。
+      if(error instanceof Pan123SyncPending)return {ok:false,syncPending:true,error:error.message};
       error.stage ||= 'baidu-backup';
       const failure=pan123Failure(error,'backup');record.original_baidu_error=failure;updateCachedRecord(record);
       return {error:failure};
@@ -1797,8 +1802,9 @@ async function backupOriginalTo123(record,codec,inMemoryBytes,context){
     return direct;
   }catch(error){
     if(transferController?.signal.aborted)return {paused:true};
-    // 文件已经进 123，只是状态没写回共享库；不能标成「备份失败」让用户误以为要重传。
-    if(error instanceof Pan123SyncPending)return {ok:true,syncPending:true,note:error.message};
+    // 文件已经进网盘，只是状态没写回共享库。保留字节、留给下次补记，
+    // 不能当 ok 清掉字节，否则重试无字节可用又会变成「未备份」。
+    if(error instanceof Pan123SyncPending)return {ok:false,syncPending:true,error:error.message};
     const message=String(error?.message||'');
     // 只有浏览器直连本身不可达（CORS/网络）才回退 Worker；原包只备份到 123 的
     // 新记录没有 R2 副本，不能回退。会话过期、同名冲突也直接上报更诚实。
@@ -1857,20 +1863,28 @@ async function runPan123Backups(records) {
       let result;
       try{
         result=await backupOriginalTo123(record,codec,bytes,context);
-        if(!result?.paused&&!result?.error)transferDone(record.name);
+        if(!result?.paused&&!result?.error&&!result?.syncPending)transferDone(record.name);
         return result;
+      }catch(error){
+        // 单条异常只记成这一条的失败，绝不能让 Promise.all 整体 reject——
+        // 否则后面还没备份的原包全部跳过，表现为「最后一个总是莫名失败」。
+        if(transferController?.signal.aborted)return {paused:true};
+        return {error:pan123Failure(error,'backup')};
       }finally{
-        // 成功才释放；失败/暂停保留内存与本机暂存字节，刷新后仍可直接重试。
+        // 成功才释放；失败/暂停/待补记都保留内存与本机暂存字节，刷新后仍可直接重试。
         if(result?.ok){backupByteStash.delete(record.id);await clearBackupBytes(record.id);}
       }
     });
     const paused=transferController.signal.aborted;
+    let writebackPending=0;
     for(const result of outcomes){
       if(result?.paused)continue;
+      if(result?.syncPending){writebackPending++;continue;}
       if(result?.error&&!issue)issue=result.error;
       else if(!result?.error)backed++;
     }
-    const message=issue?`压缩版已入 R2；本次 ${backed} 个原包已备份，${issue}。可稍后重试待备份，无需重新上传。`:paused?`压缩版已入 R2；${providerLabel}备份已暂停，可稍后重试待备份。`:`压缩版已入 R2；本次 ${backed} 个原包已备份到 ${providerLabel}。`;
+    const pendingNote=writebackPending?`，${writebackPending} 个已上传、备份状态待补记（原包字节已保留，点重试即可）`:'';
+    const message=issue?`压缩版已入 R2；本次 ${backed} 个原包已备份${pendingNote}，${issue}。可稍后重试待备份，无需重新上传。`:paused?`压缩版已入 R2；${providerLabel}备份已暂停，可稍后重试待备份。`:`压缩版已入 R2；本次 ${backed} 个原包已备份到 ${providerLabel}${pendingNote}。`;
     operationMessage(status,message,!!issue);finishTransferProgress(message,issue?1:0);
   }catch(error){operationMessage(status,`压缩版已入 R2；${providerLabel}备份未完成：${error.message}`,true);finishTransferProgress(`压缩版已入 R2；${providerLabel}备份稍后重试`,1);}
   finally{
@@ -1901,8 +1915,14 @@ async function retryOnePan123Backup(theme, button) {
   try{
     const codec=await browserCodec();
     const context={listFolder:pan123ListFolderFactory(pan123BackupConfig().token)};
+    let synced=0;try{synced=await flushPan123PendingResults();}catch{}
+    if(synced){renderThemes();openThemeDialog(theme.id);}
     const result=await backupOriginalTo123(theme,codec,backupByteStash.get(theme.id),context);
     if(result?.paused)operationMessage(status,'已暂停，原包仍保留');
+    else if(result?.syncPending){
+      // 网盘里已有文件，状态写回排队；字节保留，下次自动补记。这不是失败。
+      operationMessage(status,`原包已在 ${providerLabel}，备份状态待补记（字节已保留）。可再点一次完成补记。`);
+    }
     else if(result?.error)operationMessage(status,`备份失败：${result.error}`,true);
     else{
       backupByteStash.delete(theme.id);await clearBackupBytes(theme.id);
@@ -5642,15 +5662,18 @@ function setBackup123Enabled(enabled) {
   $('#backupTo123').checked=enabled;refreshSettingsControls();
 }
 function setBackupBaiduEnabled(enabled) {
-  try{localStorage.setItem(BACKUP_PROVIDER_KEY,enabled?'baidu':'123pan');}catch{}
-  $('#backupTo123').checked=enabled;refreshSettingsControls();
+  // 百度是唯一备份目标；这个开关只决定「是否备份原包」，不再切换 provider。
+  setBackup123Enabled(enabled);
 }
 function refreshSettingsControls() {
   const browser=state.storage?.mode==='browser-local',config=pan123BackupConfig();
   const enabled=browser?$('#backupTo123').checked:state.storage?.archive?.provider==='123pan';
+  // 123 已不再允许第三方上传，整段备份入口下掉（手机端尤其不该再看到）。
+  // 保留 DOM 只为兼容历史事件绑定与旧配置的读取；界面上不再出现这个备份口。
+  if($('#pan123Settings'))$('#pan123Settings').hidden=true;
   $('#settingsBackup123Enabled').checked=enabled;$('#settingsBackup123Enabled').disabled=Boolean(state.operation);
-  $('#settings123ToggleRow').hidden=!browser;$('#pan123BackupControls').hidden=!enabled;
-  $('#pan123SettingsSummary').textContent=!enabled?'已关闭':config.token?'已保存登录 · '+config.folder:'尚未连接，请先登录';
+  $('#settings123ToggleRow').hidden=true;$('#pan123BackupControls').hidden=true;
+  $('#pan123SettingsSummary').textContent='123 备份已停用，原包统一走百度网盘';
   const baiduEnabled=backupProvider()==='baidu';
   if($('#settingsBackupBaiduEnabled')){
     $('#settingsBackupBaiduEnabled').checked=baiduEnabled;$('#settingsBackupBaiduEnabled').disabled=Boolean(state.operation);
@@ -5664,7 +5687,7 @@ function refreshSettingsControls() {
   $('#localStorageSettings').hidden=browser;$('#syncStorage').hidden=browser;
   if(browser){
     $('#pullStorage').disabled=Boolean(state.operation);
-    $('#pan123Settings').hidden=false;$('#pan123Label').hidden=false;$('#pan123Panel').hidden=false;
+    $('#pan123Settings').hidden=true;$('#pan123Label').hidden=true;$('#pan123Panel').hidden=true;
     $('#storageInventory').innerHTML=['theme','font','asset'].map(kind=>`<div class="inventory-row"><strong>${libraryKinds[kind].name}</strong><span>${state[kind+'s'].length} 项</span></div>`).join('');
   }
   if(enabled&&!(browser?config.token:state.storage?.pan123?.configured))$('#pan123LoginDetails').open=true;
@@ -5680,13 +5703,9 @@ function renderStorageSummary(data) {
     $("#storageState").textContent = "R2 私有库";
     $("#storageForm").hidden = true;
     $("#r2SettingsLabel").hidden = true;
-    // 静态模式没有本机后端，但 123 的登录与扫码接口允许跨域，浏览器可以自己
-    // 直连，请求从用户自己的网络出口发出。平台仍可能要求验证。
-    $("#pan123Label").hidden = false;
-    // 主 WebView 不允许离开本站，这个外链点了也只会被拦下；登录入口在上方面板里。
-    const labelLink = $("#pan123Label .download-link");
-    if (labelLink) labelLink.hidden = true;
-    $("#pan123Panel").hidden = false;
+    // 原包备份统一走百度，123 备份入口整体下掉（含手机端）。
+    $("#pan123Label").hidden = true;
+    $("#pan123Panel").hidden = true;
     // 只属于本机后端的子块在这里没有对应实现：Worker 代发登录会被 123 的
     // 海外风控拦下，后台上传探针也没有对应路由，留着只会点了报错。
     $("#pan123PasswordDetails").hidden = true;
@@ -5937,7 +5956,18 @@ async function commitThemes(ids = [...selections.review]) {
           const existing=redAsset
             ? state.assets.find(record=>[record.original_sha256,record.sha256].includes(item.original_sha256))
             : state.themes.find(record=>[record.original_sha256,record.sha256].includes(item.original_sha256));
-          if(existing){await completeLocalFiles([item.file]);transferDone(name);finished++;return {item,record:existing,reused:true,redAsset:Boolean(redAsset)};}
+          if(existing){
+            // 恢复/重试时主题已在库里（上次只失败了网盘备份）。这时绝不能当纯重复跳过：
+            // 否则「继续上传」飞速跑完、本地字节被清掉，主题永远停在「未备份」，再点恢复
+            // 又没有文件可用。把本次字节暂存给这条记录，纳入备份队列补备份。
+            if(!redAsset && backupOriginals && pendingPan123Backup(existing) && raw?.byteLength){
+              backupByteStash.set(existing.id,raw);
+              await stashBackupBytes(existing.id,raw);
+              transferStage(`补备份原包到${backupProviderLabel()}`,name);
+              return {item,record:existing,reused:false,needsBackup:true,redAsset:false};
+            }
+            await completeLocalFiles([item.file]);transferDone(name);finished++;return {item,record:existing,reused:true,redAsset:Boolean(redAsset)};
+          }
           if (redAsset) {
             transferStage(`上传${redAsset}原包`, name);
             const assetSha = item.original_sha256 || await codec.sha256Hex(raw);
