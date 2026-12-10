@@ -945,13 +945,34 @@ function pauseCurrentTransfer(){
   if(!transferController||!transferState.active)return;
   transferController.abort(new DOMException('已暂停，文件保留，可继续上传','AbortError'));
   for(const worker of codecWorkers)worker.terminate();codecWorkers.length=0;
-  operationMessage($('#reviewBatchStatus'),backupPhaseActive?'正在暂停 123 备份；R2 已入库。':'正在暂停；未完成文件会保留。');$('#pauseTransfer').disabled=true;
+  operationMessage($('#reviewBatchStatus'),backupPhaseActive?`正在暂停${backupProviderLabel()}备份；R2 已入库。`:'正在暂停；未完成文件会保留。');$('#pauseTransfer').disabled=true;
+}
+// 旧版 Android WebView（APK 内嵌内核）没有 AbortSignal.timeout / AbortSignal.any：
+// 前者 Chrome 103 才有，后者要 Chrome 116。直接调用会抛 TypeError。百度备份的
+// check/upload 全部走 transferFetch，备份阶段 transferState.active=true 会带上
+// outer signal，于是命中 AbortSignal.any 分支——请求还没发出就整批失败，真实
+// 错误又被通用失败处理器套成误导文案。这里用 AbortController +
+// setTimeout 组合出等价能力，不依赖这两个较新的 API。
+function deadlineSignal(timeout, outer){
+  const controller=new AbortController();
+  const reason=new DOMException('请求超时','TimeoutError');
+  const abort=value=>{try{controller.abort(value);}catch{}};
+  const timer=setTimeout(()=>abort(reason),timeout);
+  const onAbort=()=>abort(outer?.reason);
+  if(outer){if(outer.aborted)onAbort();else outer.addEventListener('abort',onAbort,{once:true});}
+  return {signal:controller.signal,
+    timedOut:()=>controller.signal.reason===reason,
+    dispose(){clearTimeout(timer);if(outer)outer.removeEventListener('abort',onAbort);}};
 }
 async function transferFetch(url,options={},timeout=45000){
-  const outer=transferSignal(),timer=AbortSignal.timeout(timeout);
-  const signal=outer?AbortSignal.any([outer,timer]):timer;
-  try{return await fetch(url,{...options,signal});}
-  catch(error){if(outer?.aborted)throw outer.reason;if(timer.aborted)throw new Error(`连接超时：${new URL(url,location.href).pathname}；文件已保留，可重试`);throw error;}
+  const outer=transferSignal(),deadline=deadlineSignal(timeout,outer);
+  try{return await fetch(url,{...options,signal:deadline.signal});}
+  catch(error){
+    if(outer?.aborted)throw outer.reason;
+    if(deadline.timedOut())throw new Error(`连接超时：${new URL(url,location.href).pathname}；文件已保留，可重试`);
+    throw error;
+  }
+  finally{deadline.dispose();}
 }
 function uploadRequest(url,options,label,idleMs=60000){
   return new Promise((resolve,reject)=>{
@@ -1876,16 +1897,16 @@ async function runPan123Backups(records) {
       }
     });
     const paused=transferController.signal.aborted;
-    let writebackPending=0;
+    let writebackPending=0,failedCount=0;
     for(const result of outcomes){
       if(result?.paused)continue;
       if(result?.syncPending){writebackPending++;continue;}
-      if(result?.error&&!issue)issue=result.error;
+      if(result?.error){failedCount++;if(!issue)issue=result.error;}
       else if(!result?.error)backed++;
     }
     const pendingNote=writebackPending?`，${writebackPending} 个已上传、备份状态待补记（原包字节已保留，点重试即可）`:'';
-    const message=issue?`压缩版已入 R2；本次 ${backed} 个原包已备份${pendingNote}，${issue}。可稍后重试待备份，无需重新上传。`:paused?`压缩版已入 R2；${providerLabel}备份已暂停，可稍后重试待备份。`:`压缩版已入 R2；本次 ${backed} 个原包已备份到 ${providerLabel}${pendingNote}。`;
-    operationMessage(status,message,!!issue);finishTransferProgress(message,issue?1:0);
+    const message=issue?`压缩版已入 R2；本次 ${backed} 个原包已备份${pendingNote}，${issue}（共 ${failedCount} 个失败）。可稍后重试待备份，无需重新上传。`:paused?`压缩版已入 R2；${providerLabel}备份已暂停，可稍后重试待备份。`:`压缩版已入 R2；本次 ${backed} 个原包已备份到 ${providerLabel}${pendingNote}。`;
+    operationMessage(status,message,!!issue);finishTransferProgress(message,failedCount);
   }catch(error){operationMessage(status,`压缩版已入 R2；${providerLabel}备份未完成：${error.message}`,true);finishTransferProgress(`压缩版已入 R2；${providerLabel}备份稍后重试`,1);}
   finally{
     const retained=new Set(pending.filter(record=>backupByteStash.has(record.id)).map(record=>record.id));
@@ -1974,7 +1995,11 @@ const pan123Diagnostics=[];
 function pan123Failure(error,context="direct") {
   const message=String(error?.message||error?.name||'未知错误').replace(/Bearer\s+\S+/gi,'Bearer [已隐藏]').replace(/[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g,'[会话已隐藏]').replace(/(token|password|secret)(["'\s:=]+)[^\s,;"']+/gi,'$1$2[已隐藏]');
   pan123Diagnostics.push({time:new Date().toISOString(),context,stage:error?.stage||context,httpStatus:error?.httpStatus,upstreamStatus:error?.upstreamStatus,platformCode:error?.platformCode,type:error?.name||'Error',message:message.slice(0,1200)});if(pan123Diagnostics.length>30)pan123Diagnostics.shift();
-  if(context==="backup" && error instanceof TypeError)return error.stage==="source-checksum"?"无法读取旧记录的 R2 原包以补齐备份校验":"无法连接 123 备份接口，尚未收到平台错误码";
+  // 原包备份统一走百度，这里绝不能再套 123 相关的旧文案：那会把百度链路的
+  // 真实错误（如旧 WebView 不支持 AbortSignal.any 抛的 TypeError）掩盖成误导提示。
+  // 保留原始 message 供诊断，让「上传到最后一个失败」这种问题能被真正定位。
+  if(context==="backup" && error instanceof TypeError)return error.stage==="source-checksum"?"无法读取旧记录的 R2 原包以补齐备份校验":`${backupProviderLabel()}备份连接异常：${message}`;
+  if(context==="backup")return message;
   if (error?.name === "AbortError") return "连接 123 超时，请检查网络后重试；已保存的会话仍保留。";
   if (error instanceof TypeError) return "浏览器无法直连 123（网络、扩展或跨域限制）。请使用 123 官方网页登录；重新保存 R2 设置无法解决此问题。";
   return error?.message || "123 请求未完成";
@@ -1982,7 +2007,13 @@ function pan123Failure(error,context="direct") {
 async function pan123Fetch(url, options = {}) {
   // 123 控制面在移动网络下偶尔超过 15 秒，旧上限会把整批备份误停在中途，
   // 之后即使文件已经上传成功，也会被当成失败留给「重试」去补记。
-  const response = await fetch(url, {...options, signal: options.signal || AbortSignal.timeout(30000)});
+  // 同样不用 AbortSignal.timeout（旧 WebView 没有），走兼容性兜底。
+  const deadline=deadlineSignal(30000, options.signal);
+  const outer=options.signal;
+  let response;
+  try{response = await fetch(url, {...options, signal: deadline.signal});}
+  catch(error){if(outer?.aborted)throw outer.reason;if(deadline.timedOut())throw new Error('连接 123 超时，请检查网络后重试');throw error;}
+  finally{deadline.dispose();}
   const data = await response.json().catch(() => null);
   if (!data) throw new Error(`123 返回了无法识别的内容（HTTP ${response.status}），请使用官方网页完成登录验证。`);
   if (!response.ok) throw new Error(`123 接口 HTTP ${response.status}：${data.message || data.msg || "请求被拒绝"}`);
@@ -3649,8 +3680,9 @@ function transferDone(current = "", failed = false) {
   updateTransferProgress({ completed: transferState.completed + 1, failed: transferState.failed + (failed ? 1 : 0), current });
 }
 function finishTransferProgress(message, failed = transferState.failed) {
-  clearInterval(transferClock);if(transferController?.signal.aborted)message=backupPhaseActive?"R2 已入库；123 备份已暂停，可稍后重试":"已暂停，未完成文件保留，可继续上传";
-  updateTransferProgress({ active: false, title: message, stage: backupPhaseActive?(transferController?.signal.aborted?"123 备份已暂停":failed?"123 备份待重试":"123 备份完成"):transferController?.signal.aborted?"已暂停，文件保留":failed ? "处理完成，但有项目失败" : "全部完成", current: failed ? `失败 ${failed} 项，可查看错误后重试` : "已写入共享 R2" });
+  const backupLabel=backupProviderLabel();
+  clearInterval(transferClock);if(transferController?.signal.aborted)message=backupPhaseActive?`R2 已入库；${backupLabel}备份已暂停，可稍后重试`:"已暂停，未完成文件保留，可继续上传";
+  updateTransferProgress({ active: false, title: message, stage: backupPhaseActive?(transferController?.signal.aborted?`${backupLabel}备份已暂停`:failed?`${backupLabel}备份待重试`:`${backupLabel}备份完成`):transferController?.signal.aborted?"已暂停，文件保留":failed ? "处理完成，但有项目失败" : "全部完成", current: failed ? `失败 ${failed} 项，可查看错误后重试` : "已写入共享 R2" });
   const finalPatch = {...(cloudJobPatch || {}), status: failed ? "partial" : "completed", stage: message,
     completed: transferState.completed, failed, total: transferState.total, result: message};
   cloudJobPatch = null; clearTimeout(cloudJobTimer);
