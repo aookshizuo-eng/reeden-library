@@ -73,4 +73,31 @@ const deadlineSignal = factory(globalThis.AbortController, globalThis.DOMExcepti
   assert.equal(d.signal.aborted, false, "dispose 后定时器应被清除，不再中止");
 }
 
-console.log("PASS: 旧版 WebView 无 AbortSignal.any/timeout 时，百度备份超时与暂停信号仍正常工作。");
+// 5) 源码级断言：高频路径不得直接依赖旧 WebView 缺失的新版 API。
+// 这些函数在 setView / 快照保存 / 导入登记里被反复调用，一旦旧内核没有就整段流程中断。
+assert.ok(!/structuredClone\(\{records:/.test(app), "快照保存仍直接调用 structuredClone，旧 WebView 会抛 ReferenceError");
+assert.ok(app.includes("function cloneSnapshot(") && app.includes('typeof structuredClone === "function"'), "缺少 cloneSnapshot 兼容兜底");
+const setViewLine = app.split("\n").find(line => line.includes("Object.hasOwn(viewNames"));
+assert.ok(setViewLine && setViewLine.includes('typeof Object.hasOwn === "function"'), "setView 仍无兜底地直接调用 Object.hasOwn，旧 WebView 切视图会抛错");
+assert.ok(app.includes("Object.prototype.hasOwnProperty.call(viewNames"), "setView 缺少 hasOwnProperty 兜底");
+assert.ok(app.includes("function uid("), "缺少 uid() 兼容函数");
+const uuidLines = app.split("\n").filter(line => line.includes("crypto.randomUUID()"));
+const unguardedUuid = uuidLines.filter(line => !(line.includes('typeof crypto.randomUUID === "function"')));
+assert.equal(unguardedUuid.length, 0, `仍有 ${unguardedUuid.length} 处无兜底地直接调用 crypto.randomUUID()：${unguardedUuid.join(" | ")}`);
+
+// 6) cloneSnapshot 兜底实测：在没有 structuredClone 的环境里深拷贝，且不共享引用。
+{
+  const csStart = app.indexOf("function cloneSnapshot(");
+  const csEnd = app.indexOf("\nfunction saveDeviceSnapshot(", csStart);
+  assert.ok(csStart >= 0 && csEnd > csStart, "cloneSnapshot 提取失败");
+  const cloneSnapshot = new Function(`${app.slice(csStart, csEnd)}\nreturn cloneSnapshot;`)();
+  const src = {records: [{id: "a", meta: {n: 1}}], at: 123, buf: new Uint8Array([1, 2, 3])};
+  const copy = cloneSnapshot(src);
+  assert.notEqual(copy, src, "应返回新对象");
+  assert.notEqual(copy.records[0].meta, src.records[0].meta, "嵌套对象也应深拷贝");
+  copy.records[0].meta.n = 99;
+  assert.equal(src.records[0].meta.n, 1, "修改副本不应影响原对象");
+  assert.deepEqual([...copy.buf], [1, 2, 3], "TypedArray 应正确克隆");
+}
+
+console.log("PASS: 旧版 WebView 兼容性兜底（AbortSignal / structuredClone / Object.hasOwn / randomUUID）全部生效。");

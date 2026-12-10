@@ -639,11 +639,31 @@ async function readDeviceSnapshot() {
     request.onerror = () => reject(request.error);
   });
 }
+// structuredClone 需要 Chrome 98+；旧版 APK WebView 没有它。快照保存是高频路径，
+// 一旦在这里抛 ReferenceError 整条本机缓存链就断了（落回「刷新后要重存」的老毛病）。
+// 用递归克隆兜底，并正确保留 ArrayBuffer / TypedArray / Date。
+// crypto.randomUUID 需要安全上下文 + Chrome 92+；APK 内嵌 WebView 用 file:// 或
+// 非安全源加载时可能没有它。统一走这个兜底，避免导入/续传/本地登记处抛 TypeError。
+function uid(){
+  try { if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID(); } catch {}
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
+}
+function cloneSnapshot(value){
+  if (typeof structuredClone === "function") return structuredClone(value);
+  if (value === null || typeof value !== "object") return value;
+  if (value instanceof Date) return new Date(value.getTime());
+  if (ArrayBuffer.isView(value)) return new value.constructor(value);
+  if (value instanceof ArrayBuffer) return value.slice(0);
+  if (Array.isArray(value)) return value.map(cloneSnapshot);
+  const out = {};
+  for (const key of Object.keys(value)) out[key] = cloneSnapshot(value[key]);
+  return out;
+}
 function saveDeviceSnapshot() {
   clearTimeout(cacheSaveTimer);
   cacheSaveTimer = setTimeout(() => {
     const scope = apiBase || "local";
-    const snapshot = structuredClone({records: browserLibraryRecordsCache, at: browserLibraryRecordsLoadedAt, storage: state.storage, jobs: state.jobs, jobsAt: jobsSnapshotAt});
+    const snapshot = cloneSnapshot({records: browserLibraryRecordsCache, at: browserLibraryRecordsLoadedAt, storage: state.storage, jobs: state.jobs, jobsAt: jobsSnapshotAt});
     deviceWriteQueue = deviceWriteQueue.catch(() => {}).then(async () => {
       const db = await deviceDB();
       await new Promise((resolve, reject) => {
@@ -3870,7 +3890,8 @@ function toggleAll(kind, checked) {
 }
 const viewNames = { import: "导入", themes: "主题库", fonts: "字体库", assets: "收藏库", jobs: "后台任务", storage: "设置" };
 function setView(view, replace = false) {
-  if (!Object.hasOwn(viewNames, view)) view = "themes";
+  // Object.hasOwn 需要 Chrome 93+；旧版 APK WebView 用兼容写法，切视图是高频路径。
+  if (!(typeof Object.hasOwn === "function" ? Object.hasOwn(viewNames, view) : Object.prototype.hasOwnProperty.call(viewNames, view))) view = "themes";
   const changed = state.activeView !== view;
   state.activeView = view;
   if (view !== "storage") stopPan123Qr();
@@ -5824,7 +5845,7 @@ async function analyzeFiles(files) {
         signal.throwIfAborted();
         const originalSha=await codec.sha256Hex(raw);
         const existing=state.themes.find(record=>record.original_sha256===originalSha||record.sha256===originalSha);
-        if(existing)return {staging_id:'browser-'+crypto.randomUUID(),file,original_sha256:originalSha,info:{...existing,name:themeIdentity(existing).title,source_name:file.name,bytes:file.size},duplicates:[existing],preview_urls:{light:existing.preview_light_url,dark:existing.preview_dark_url}};
+        if(existing)return {staging_id:'browser-'+uid(),file,original_sha256:originalSha,info:{...existing,name:themeIdentity(existing).title,source_name:file.name,bytes:file.size},duplicates:[existing],preview_urls:{light:existing.preview_light_url,dark:existing.preview_dark_url}};
         let entries = [];
         let inspection;
         try {
@@ -5891,7 +5912,7 @@ async function analyzeFiles(files) {
         const autoCategory = toneCategories[0] || "";
         const info = { ...identity, source_name: file.name, bytes: raw.length, container_format: inspection.format, compression_supported: inspection.compressionSupported !== false, preview_details: previewDetails, preview_tone: tone, auto_category: autoCategory, auto_categories: toneCategories, red_asset: redAssetCategory({header: inspection?.header, container_format: inspection.format, source_name: file.name, entries}) };
         const duplicateRecords = browserDuplicateCandidates(identity.name, identity.author);
-        return { staging_id: `browser-${crypto.randomUUID?.() || `${Date.now()}-${Math.random()}`}`, file, original_sha256:originalSha, preview_blob:previewBlob, inspection, info, duplicates: duplicateRecords.map(record => ({ ...record })), preview_urls: { light: previewUrl, dark: "" } };
+        return { staging_id: `browser-${uid()}`, file, original_sha256:originalSha, preview_blob:previewBlob, inspection, info, duplicates: duplicateRecords.map(record => ({ ...record })), preview_urls: { light: previewUrl, dark: "" } };
       };
       const outcomes=await mapConcurrent(valid,BROWSER_TASK_CONCURRENCY,async(file,index)=>{
         if(signal.aborted)return {file,paused:true};
@@ -7020,7 +7041,7 @@ function isStagedResumable(job, now = Date.now()) {
 async function resumeStagedJobs(onlyId='') {
   if(stagedResumeBusy || state.operation){toast('请等待当前批次结束');return;}
   await ensureWriteAccess();stagedResumeBusy=true;
-  const status=$('#jobsStatus'),owner=crypto.randomUUID();let currentJob,heartbeat;
+  const status=$('#jobsStatus'),owner=uid();let currentJob,heartbeat;
   try {
     const data=await api('/api/jobs');
     const queued=(data.items||[]).filter(job=>(!onlyId || job.id===onlyId)&&isStagedResumable(job));
@@ -7183,7 +7204,7 @@ async function rememberLocalFiles(files) {
   for(const file of files) {
     if(localFileIds.has(file))continue;
     const source=pickedFileSources.get(file)?.entry;
-    const row={id:crypto.randomUUID(),apiBase,file,archivePath:file.archivePath||'',created_at:Date.now(),handle:source?.handle||null,parent:source?.parent||null,directory:source?.directory||null,path:source?.path||file.name};
+    const row={id:uid(),apiBase,file,archivePath:file.archivePath||'',created_at:Date.now(),handle:source?.handle||null,parent:source?.parent||null,directory:source?.directory||null,path:source?.path||file.name};
     try {await transferStore('readwrite',store=>store.put(row));}
     catch(error) {
       if(error?.name==='DataCloneError'){row.handle=null;row.parent=null;row.directory=null;try{await transferStore('readwrite',store=>store.put(row));}catch{throw new Error('浏览器空间不足，无法保存恢复副本。请分批导入或使用云端暂存。');}}
