@@ -60,6 +60,7 @@ for (const marker of ["function primeBaiduAuthorize", "function syncBaiduAuthori
     "/readerTitleStyle|titleStyle/i.test(resourceType)", "if (kind === \"titleStyle\") return \"标题样式\"",
     "function batchImportCategories", "function withBatchCategories", "batchImportCategory",
     "function deadlineSignal(", "if(deadline.timedOut())throw new Error(`连接超时", "${backupProviderLabel()}备份连接异常", "const backupLabel=backupProviderLabel()", "failedCount", "function cloneSnapshot(", "function uid(", "typeof Object.hasOwn === \"function\"",
+    "async function privateSha256Hex(", "configs.push({path, mapped: true, sha256: item.sha256, length: item.bytes.length})",
     "categories: withBatchCategories(", "tags: withBatchCategories([])", "{ value: \"titleStyle\", label: \"标题样式\"",
     "function setFontPreviewState", "function failFontPreview", "function retryFontPreview", "data-font-retry", "font-specimen-note"]) {
   if (!app.includes(marker)) errors.push(`前端缺少关键回归标记：${marker}`);
@@ -111,6 +112,7 @@ const [workerEntry, workerApi] = await Promise.all([
 if (!workerEntry.includes('from "../pages/worker-api.js"') || !workerEntry.includes("export {default}")) errors.push("worker/worker.js 未复用 pages/worker-api.js，独立 Worker 接口会分叉");
 if (!workerApi.includes("const index = data.records.findIndex(item => item.kind === \"theme\"")) errors.push("pages/worker-api.js 百度备份写回仍能因并发版本冲突把成功记录写成未备份");
 if (!workerApi.includes("20 * (attempt + 1) + Math.floor(Math.random() * 25)")) errors.push("pages/worker-api.js 的 ETag 乐观锁重试缺少退避+抖动，多主题并发备份写回会大面积 409");
+if (!workerApi.includes("configMeta.set(item.path, {length, sha256: sha})")) errors.push("pages/worker-api.js 重封仍在要求 mapped 大配置上传字节，40MB 主题会报「配置资源过大」");
 for (const route of ['"/api/library" && request.method === "DELETE"', '"/api/private/repack"', '"/api/private/directory"', '"/api/private/seal"', '"/api/backup/123"', '"/api/backup/123/verify"', '"/api/backup/123/list"', '"/api/backup/123/result"', '"/api/jobs"', '"/api/download" && request.method === "GET"']) {
   if (!workerApi.includes(route)) errors.push(`pages/worker-api.js 缺少关键路由：${route}`);
 }

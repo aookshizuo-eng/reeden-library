@@ -177,6 +177,34 @@ const mappedManifest = JSON.parse(decoder.decode(await crypto.subtle.decrypt({na
 assert.equal(mappedManifest.entries[0].sha256, mappedThemeSha);
 assert.equal(mappedManifest.entries[0].length, mappedThemeBytes.length);
 
+// 回归：43 MB 主题的 reader_schema 单文件映射后仍可能超过 8 MB。字节留在浏览器
+// 本地拼包，Worker 只登记 length + sha256，必须能正常重封（不能报「配置资源过大」）。
+const hugeConfigSha = "b".repeat(64);
+const hugeConfigLength = 12 * 1024 * 1024;
+const metaOnlySealResponse = await handle(new Request("https://worker.example/api/private/seal", {
+  method: "POST", headers: headers(), body: JSON.stringify({
+    prefix_base64: toBase64(prefix),
+    replacements: [],
+    configs: [{path: "theme.json", mapped: true, sha256: hugeConfigSha, length: hugeConfigLength}],
+  }),
+}), env);
+assert.equal(metaOnlySealResponse.status, 200, "大配置只报元数据时应能重封：" + await metaOnlySealResponse.clone().text());
+const metaOnlySeal = await metaOnlySealResponse.json();
+assert.equal(metaOnlySeal.entries[0].length, hugeConfigLength, "大配置长度必须按声明长度写入目录");
+assert.equal(metaOnlySeal.entries[0].sha256, hugeConfigSha, "大配置 sha256 必须按声明值写入目录");
+assert.equal(metaOnlySeal.entries[0].config, true);
+assert.equal(metaOnlySeal.configs.length, 0, "元数据形式的大配置不应回传字节");
+assert.equal(metaOnlySeal.total_length, Buffer.from(metaOnlySeal.prefix_base64, "base64").length + metaOnlySeal.entries.reduce((sum, entry) => sum + entry.length, 0), "目录总长必须包含声明的大配置长度");
+
+const missingShaSeal = await handle(new Request("https://worker.example/api/private/seal", {
+  method: "POST", headers: headers(), body: JSON.stringify({
+    prefix_base64: toBase64(prefix),
+    replacements: [],
+    configs: [{path: "theme.json", mapped: true, length: hugeConfigLength}],
+  }),
+}), env);
+assert.equal(missingShaSeal.status, 422, "元数据形式的大配置必须带 sha256");
+
 const badMapped = await handle(new Request("https://worker.example/api/private/seal", {
   method: "POST", headers: headers(), body: JSON.stringify({
     prefix_base64: toBase64(prefix),
@@ -185,4 +213,64 @@ const badMapped = await handle(new Request("https://worker.example/api/private/s
   }),
 }), env);
 assert.equal(badMapped.status, 422);
+// 端到端：真实含 12 MB reader_schema 的私有 RED。字节留在浏览器本地，Worker 只登记
+// 长度与 sha256，也必须能重封出结构正确的 RED（截图「配置资源过大：…/schema.json」）。
+{
+  const bigSchema = encoder.encode(JSON.stringify({blocks: Array.from({length: 260000}, (_, i) => ({i, t: `区块-${i}`, w: (i % 97) / 3}))}));
+  assert.ok(bigSchema.length > 8 * 1024 * 1024, "夹具 schema 必须超过 8 MB 才能真正复现");
+  const smallTheme = encoder.encode(JSON.stringify({name: "Big", light: {backgroundImage: "assets/image.img", backgroundHash: `${oldSha}.img`}}));
+  const bigEntries = [
+    {path: "theme.json", offset: 0, length: smallTheme.length, sha256: await imageSha(smallTheme)},
+    {path: "reader_schema/01a1c868-4c18-7e33-bd98-5c646b77b686/schema.json", offset: smallTheme.length, length: bigSchema.length, sha256: await imageSha(bigSchema)},
+    {path: "assets/image.img", offset: smallTheme.length + bigSchema.length, length: image.length, sha256: oldSha},
+  ];
+  const bigNonce = crypto.getRandomValues(new Uint8Array(12));
+  const bigManifestBytes = new Uint8Array(await crypto.subtle.encrypt({name: "AES-GCM", iv: bigNonce}, key, encoder.encode(JSON.stringify({version: 2, payloadKind: "directory", entries: bigEntries}))));
+  const bigHeaderBytes = encoder.encode(JSON.stringify({...header, manifestNonce: Buffer.from(bigNonce).toString("base64"), manifestLength: bigManifestBytes.length}));
+  const bigPrefixLength = 8 + bigHeaderBytes.length + bigManifestBytes.length;
+  const bigRaw = new Uint8Array(bigPrefixLength + smallTheme.length + bigSchema.length + image.length);
+  bigRaw.set([0x52, 0x45, 0x44, 0x10], 0);
+  new DataView(bigRaw.buffer).setUint32(4, bigHeaderBytes.length, false);
+  bigRaw.set(bigHeaderBytes, 8);
+  bigRaw.set(bigManifestBytes, 8 + bigHeaderBytes.length);
+  bigRaw.set(smallTheme, bigPrefixLength);
+  bigRaw.set(bigSchema, bigPrefixLength + smallTheme.length);
+  bigRaw.set(image, bigPrefixLength + smallTheme.length + bigSchema.length);
+  const bigPrefix = bigRaw.subarray(0, bigPrefixLength);
+
+  const bigDirectoryResponse = await handle(new Request("https://worker.example/api/private/directory", {method: "POST", headers: headers(), body: JSON.stringify({prefix_base64: toBase64(bigPrefix)})}), env);
+  assert.equal(bigDirectoryResponse.status, 200, "12 MB schema 主题读目录失败：" + await bigDirectoryResponse.clone().text());
+  assert.equal((await bigDirectoryResponse.json()).entries.length, 3);
+
+  const bigSealResponse = await handle(new Request("https://worker.example/api/private/seal", {
+    method: "POST", headers: headers(), body: JSON.stringify({
+      prefix_base64: toBase64(bigPrefix),
+      replacements: [{path: "assets/image.img", old_sha256: oldSha, new_sha256: newSha, new_length: replacement.length, new_extension: "webp"}],
+      configs: [
+        {path: "theme.json", bytes_base64: toBase64(smallTheme)},
+        {path: "reader_schema/01a1c868-4c18-7e33-bd98-5c646b77b686/schema.json", mapped: true, sha256: await imageSha(bigSchema), length: bigSchema.length},
+      ],
+    }),
+  }), env);
+  assert.equal(bigSealResponse.status, 200, "8 MB 以上的配置仍必须能重封：" + await bigSealResponse.clone().text());
+  const bigSeal = await bigSealResponse.json();
+  const schemaEntry = bigSeal.entries.find(entry => entry.source_path.startsWith("reader_schema/"));
+  assert.equal(schemaEntry.length, bigSchema.length, "大 schema 长度必须原样写入目录");
+  assert.equal(schemaEntry.sha256, await imageSha(bigSchema), "大 schema 哈希必须原样写入目录");
+  assert.equal(schemaEntry.config, true, "大 schema 必须标记为配置资源");
+  // 与浏览器一致的本地拼包：主题配置用 Worker 回传的映射结果，大 schema 直接用本地字节。
+  const mappedBigTheme = Buffer.from(bigSeal.configs[0].bytes_base64, "base64");
+  const assembledBig = Buffer.concat([Buffer.from(bigSeal.prefix_base64, "base64"), mappedBigTheme, Buffer.from(bigSchema), Buffer.from(replacement)]);
+  assert.equal(assembledBig.length, bigSeal.total_length, "本地拼包长度必须与 Worker 给出的目录总长一致");
+  const bigHeaderLength = new DataView(assembledBig.buffer, assembledBig.byteOffset, assembledBig.byteLength).getUint32(4, false);
+  const sealedBigHeader = JSON.parse(decoder.decode(assembledBig.subarray(8, 8 + bigHeaderLength)));
+  const sealedBigManifest = JSON.parse(decoder.decode(await crypto.subtle.decrypt({name: "AES-GCM", iv: Buffer.from(sealedBigHeader.manifestNonce, "base64")}, key, assembledBig.subarray(8 + bigHeaderLength, 8 + bigHeaderLength + sealedBigHeader.manifestLength))));
+  const sealedSchema = sealedBigManifest.entries.find(entry => entry.path.startsWith("reader_schema/"));
+  assert.equal(sealedSchema.length, bigSchema.length);
+  assert.equal(sealedSchema.sha256, await imageSha(bigSchema));
+  const schemaStart = 8 + bigHeaderLength + sealedBigHeader.manifestLength + sealedSchema.offset;
+  assert.deepEqual(Array.from(assembledBig.subarray(schemaStart, schemaStart + 32)), Array.from(bigSchema.subarray(0, 32)), "大 schema 必须原样落在重封后的位置");
+  assert.equal(Buffer.from(mappedBigTheme).toString(), JSON.stringify({name: "Big", light: {backgroundImage: "assets/image.img", backgroundHash: `${newSha}.img`}}), "小配置仍需按替换规则改写引用");
+}
+
 console.log("private repack worker tests passed");

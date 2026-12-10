@@ -110,4 +110,17 @@ for (const route of ["/api/private/directory", "/api/private/seal", "/api/privat
   assert.ok(tail.includes("PRIVATE_WORKER_TIMEOUT"), `${route} 未放宽超时，大主题会 45 秒超时（截图 /api/private/seal）`);
 }
 
-console.log("PASS: 旧版 WebView 兼容兜底 + 加密主题重封超时放宽全部生效。");
+// 8) 大配置不得再以字节形式上传：43MB 主题的 reader_schema 单文件映射后仍可能
+// 超过 Worker 的单配置字节上限，会报「配置资源过大：…/schema.json」整包重封失败。
+// 字节留在浏览器本地拼包，请求只带长度与 sha256。
+const mappedPushLine = app.split("\n").find(line => line.includes("configs.push({path, mapped: true"));
+assert.ok(mappedPushLine, "找不到大配置的 mapped 提交语句");
+assert.ok(!mappedPushLine.includes("bytes_base64"), "大配置仍在请求体里传 base64 字节，会撞 Worker 单配置上限");
+assert.ok(mappedPushLine.includes("length: item.bytes.length"), "大配置必须上报 length，否则 Worker 无法写入目录长度");
+assert.ok(mappedPushLine.includes("sha256: item.sha256"), "大配置必须上报 sha256");
+assert.ok(app.includes("async function privateSha256Hex("), "缺少本地 SHA-256 兜底：codec 缺哈希能力时大配置会退回明文上传");
+const workerApiForSeal = await readFile(new URL("../pages/worker-api.js", import.meta.url), "utf8");
+assert.ok(/configMeta\.set\(item\.path, \{length, sha256: sha\}\)/.test(workerApiForSeal), "Worker 未支持只登记长度与 sha256 的 mapped 配置");
+assert.ok(!/const configByPath = new Map\(\)/.test(workerApiForSeal), "Worker 仍在要求 mapped 配置上传字节");
+
+console.log("PASS: 旧版 WebView 兼容兜底 + 加密主题重封超时放宽 + 大配置元数据重封全部生效。");

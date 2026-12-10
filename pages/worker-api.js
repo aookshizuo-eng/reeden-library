@@ -102,7 +102,10 @@ const PRIVATE_MAX_RESOURCE = 80 * 1024 * 1024;
 // 由浏览器先按同一规则映射好，这里只登记字节与哈希，不再解析。
 const PRIVATE_MAX_CONFIG = 1024 * 1024;
 const PRIVATE_MAX_MAPPED_CONFIG = 8 * 1024 * 1024;
-const PRIVATE_MAX_MAPPED_TOTAL = 32 * 1024 * 1024;
+// 大配置只上报长度与 sha256（字节在浏览器本地拼包），所以这个总量是「声明长度」
+// 之和，不是请求体大小。上限放宽到 128 MB，与重封后的资源总长上限（256 MB）配合，
+// 避免 40 MB 级别的主题因为几份大 schema 加起来超 32 MB 而整包重封失败。
+const PRIVATE_MAX_MAPPED_TOTAL = 128 * 1024 * 1024;
 
 // R2 list() returns object keys, so records still need individual reads. Keep
 // those reads bounded but concurrent; serial reads made a library refresh take
@@ -1100,33 +1103,39 @@ async function sealPrivatePrefix(request, env) {
       if (changed.has(entry.path)) throw new Error(`资源重复替换：${item.path}`);
       changed.set(entry.path, {newPath, newSha, newLength: item.new_length});
     }
-    const configByPath = new Map();
-    const configShaByPath = new Map();
+    const configMeta = new Map();
     const outputConfigs = [];
     let mappedTotal = 0;
     for (const item of configs) {
       if (!item || typeof item !== "object" || !byPath.has(item.path)) throw new Error("配置资源路径无效");
       if (!String(item.path).toLowerCase().endsWith(".json")) throw new Error("配置资源不是 JSON");
-      const bytes = base64Bytes(item.bytes_base64, `configs ${item.path}`);
       if (item.mapped) {
-        // 浏览器已经改好引用：大 schema 在这里 JSON.parse 会撞 CPU 上限，所以只
-        // 校验形状、登记字节与哈希，映射规则与 mapPrivateRefs 完全一致。
-        if (bytes.length > PRIVATE_MAX_MAPPED_CONFIG) throw new Error(`配置资源过大：${item.path}`);
-        mappedTotal += bytes.length;
-        if (mappedTotal > PRIVATE_MAX_MAPPED_TOTAL) throw new Error("配置资源总量超过处理上限");
+        // 浏览器已经按同一规则改好引用，原始字节留在浏览器本地拼包。这里只登记
+        // 长度与 sha256 —— 大配置（reader_schema 单文件可能十几 MB）不再随请求上传，
+        // 否则会撞上一处固定字节上限，表现为「配置资源过大」整包重封失败；同时请求体
+        // 也不会随主题变大而膨胀，重封不再需要把几 MB 的 JSON 传两遍。
+        // 仍兼容旧客户端：带了 bytes_base64 就以真实字节长度为准。
         const sha = String(item.sha256 || "").toLowerCase();
         if (!/^[a-f0-9]{64}$/.test(sha)) throw new Error(`配置资源 SHA-256 无效：${item.path}`);
-        configByPath.set(item.path, bytes);
-        configShaByPath.set(item.path, sha);
+        let length = Number(item.length);
+        if (item.bytes_base64) {
+          const bytes = base64Bytes(item.bytes_base64, `configs ${item.path}`);
+          if (bytes.length > PRIVATE_MAX_MAPPED_CONFIG) throw new Error(`配置资源过大：${item.path}（${bytes.length} 字节，超过 ${PRIVATE_MAX_MAPPED_CONFIG / 1048576} MB 的单配置上限）`);
+          length = bytes.length;
+        }
+        if (!Number.isSafeInteger(length) || length < 1 || length > PRIVATE_MAX_RESOURCE) throw new Error(`配置资源长度无效：${item.path}`);
+        mappedTotal += length;
+        if (mappedTotal > PRIVATE_MAX_MAPPED_TOTAL) throw new Error("配置资源总量超过处理上限");
+        configMeta.set(item.path, {length, sha256: sha});
         continue;
       }
-      if (bytes.length > PRIVATE_MAX_CONFIG) throw new Error(`配置资源过大：${item.path}（超过 1 MB 的配置需由客户端先映射引用后上传）`);
+      const bytes = base64Bytes(item.bytes_base64, `configs ${item.path}`);
+      if (bytes.length > PRIVATE_MAX_CONFIG) throw new Error(`配置资源过大：${item.path}（${bytes.length} 字节，超过 1 MB 上限，需由客户端先映射引用后上传）`);
       let document;
       try { document = JSON.parse(new TextDecoder().decode(bytes)); } catch { throw new Error(`配置资源无法解析：${item.path}`); }
       const mapped = mapPrivateRefs(document, hashReplacements, pathReplacements, extensionReplacements, item.path);
       const output = new TextEncoder().encode(JSON.stringify(mapped));
-      configByPath.set(item.path, output);
-      configShaByPath.set(item.path, await digestHex(output));
+      configMeta.set(item.path, {length: output.length, sha256: await digestHex(output)});
       outputConfigs.push({path: item.path, bytes_base64: base64String(output)});
     }
     const newManifest = cloneJson(manifest);
@@ -1137,21 +1146,21 @@ async function sealPrivatePrefix(request, env) {
       const sourcePath = entry.path;
       const sourceOffset = entry.offset;
       const change = changed.get(sourcePath);
-      const configBytes = configByPath.get(sourcePath);
+      const config = configMeta.get(sourcePath);
       if (change) {
         entry.path = change.newPath;
         entry.length = change.newLength;
         entry.sha256 = change.newSha;
-      } else if (configBytes) {
-        entry.length = configBytes.length;
-        entry.sha256 = configShaByPath.get(sourcePath) || await digestHex(configBytes);
+      } else if (config) {
+        entry.length = config.length;
+        entry.sha256 = config.sha256;
       }
       if (seen.has(entry.path)) throw new Error("重封后的资源路径冲突");
       seen.add(entry.path);
       entry.offset = cursor;
       cursor += entry.length;
       if (!Number.isSafeInteger(cursor) || cursor > 256 * 1024 * 1024) throw new Error("重封后的资源总长越界");
-      outputEntries.push({path: entry.path, source_path: sourcePath, source_offset: sourceOffset, offset: entry.offset, length: entry.length, sha256: entry.sha256, config: Boolean(configBytes), replaced: Boolean(change)});
+      outputEntries.push({path: entry.path, source_path: sourcePath, source_offset: sourceOffset, offset: entry.offset, length: entry.length, sha256: entry.sha256, config: Boolean(config), replaced: Boolean(change)});
     }
     const nonce = crypto.getRandomValues(new Uint8Array(12));
     const nextManifest = new TextEncoder().encode(JSON.stringify(newManifest));

@@ -1336,9 +1336,18 @@ function mapPrivateRefsClient(value, maps, configPath = "") {
   }
   return value;
 }
+async function privateSha256Hex(bytes) {
+  // codec.sha256Hex 在正常构建里一定存在；这里再做一层兜底，避免它缺失时大配置
+  // 被静默跳过映射、退回明文上传，最后撞上 Worker 的 1 MB 配置上限。
+  if (typeof crypto?.subtle?.digest === "function") {
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+    return [...digest].map(byte => byte.toString(16).padStart(2, "0")).join("");
+  }
+  throw new Error("当前环境无法计算 SHA-256，无法重封加密主题");
+}
 async function mapLargePrivateConfigs(entries, slice, replacements, codec) {
   const result = new Map();
-  if (typeof codec?.sha256Hex !== "function") return result;
+  const sha256Hex = typeof codec?.sha256Hex === "function" ? bytes => codec.sha256Hex(bytes) : privateSha256Hex;
   const maps = privateRefMaps(replacements);
   for (const entry of entries) {
     if (!/\.json$/i.test(entry.path)) continue;
@@ -1346,18 +1355,27 @@ async function mapLargePrivateConfigs(entries, slice, replacements, codec) {
     if (bytes.length <= PRIVATE_CONFIG_INLINE_LIMIT) continue;
     let text;
     try { text = new TextDecoder().decode(bytes); } catch { continue; }
-    let document;
-    try { document = JSON.parse(text); } catch { continue; }
+    let document = null;
+    try { document = JSON.parse(text); } catch { document = null; }
     const lower = text.toLowerCase();
     const touched = maps.tokens.size > 0 && [...maps.tokens].some(token => lower.includes(token));
     // 关键：只要配置超过 512 KB 就一律以 mapped 形式提交，哪怕里面没有被替换的
     // 图片引用。以前「没有引用就跳过」会让这份大 JSON 以 base64 明文回给 Worker，
     // Worker 再去 JSON.parse 就撞上 1 MB 上限与 10 ms CPU，整包重封直接 422。
-    // 现在 Worker 对这些大配置只登记字节和 sha256，既不解析也不算大小账。
-    const mappedBytes = touched
-      ? new TextEncoder().encode(JSON.stringify(mapPrivateRefsClient(document, maps, entry.path)))
-      : bytes.slice();
-    result.set(entry.path, {bytes: mappedBytes, sha256: await codec.sha256Hex(mappedBytes)});
+    // 现在 Worker 对这些大配置只登记长度和 sha256，既不解析也不算大小账。
+    let mappedBytes;
+    if (!document) {
+      // 手机上解析十几 MB 的 JSON 可能直接失败（内存/栈限制）。解析不了不代表内容
+      // 有问题：只要没命中任何待替换引用，内容本来就不需要改写，按原字节提交即可，
+      // 不必因此整包失败。
+      if (touched) throw new Error(`加密配置无法解析且含有待替换引用：${entry.path}`);
+      mappedBytes = bytes.slice();
+    } else {
+      mappedBytes = touched
+        ? new TextEncoder().encode(JSON.stringify(mapPrivateRefsClient(document, maps, entry.path)))
+        : bytes.slice();
+    }
+    result.set(entry.path, {bytes: mappedBytes, sha256: await sha256Hex(mappedBytes)});
   }
   return result;
 }
@@ -1426,7 +1444,10 @@ async function compressPrivateRedWithDirectory(raw, codec, options, prefix, dire
   const configs = entries
     .filter(entry => /\.json$/i.test(entry.path) && !localConfigs.has(entry.path))
     .map(entry => ({path: entry.path, bytes_base64: base64Bytes(slice(entry))}));
-  for (const [path, item] of localConfigs) configs.push({path, bytes_base64: base64Bytes(item.bytes), mapped: true, sha256: item.sha256});
+  // 大配置只上报长度与 sha256：映射后的字节本来就留在本地（configMap 直接用），
+  // 再 base64 传一遍只会把请求体撑到几十 MB，并撞上 Worker 的单配置字节上限——
+  // 表现就是 43 MB 主题报「配置资源过大：reader_schema/…/schema.json」。
+  for (const [path, item] of localConfigs) configs.push({path, mapped: true, sha256: item.sha256, length: item.bytes.length});
   const seal = await privateSeal(prefix, replacements, configs);
   const configMap = new Map([...localConfigs].map(([path, item]) => [path, item.bytes]));
   for (const item of seal.configs || []) configMap.set(item.path, bytesFromBase64(item.bytes_base64));
