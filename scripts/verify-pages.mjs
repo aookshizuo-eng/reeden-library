@@ -91,14 +91,14 @@ for (const file of ["app.js", "free_codec.js", "free_codec_worker.js", "omggif.j
   const result = spawnSync(process.execPath, ["--check", path.join(source, file)], {encoding: "utf8"});
   if (result.status !== 0) errors.push(`${file} 语法检查失败：${(result.stderr || result.stdout).trim()}`);
 }
-for (const script of ["scripts/remote-import.mjs", "scripts/test-baidu-backup-retry.mjs", "scripts/test-baidu-reuse-check.mjs", "scripts/test-legacy-webview.mjs"]) {
+for (const script of ["scripts/remote-import.mjs", "scripts/test-baidu-backup-retry.mjs", "scripts/test-baidu-reuse-check.mjs", "scripts/test-legacy-webview.mjs", "scripts/test-baidu-multi-browser.mjs"]) {
   const result = spawnSync(process.execPath, ["--check", path.join(root, script)], {encoding: "utf8"});
   if (result.status !== 0) errors.push(`${script} 语法检查失败：${(result.stderr || result.stdout).trim()}`);
 }
 // 压缩引用映射的规则必须三处一致（浏览器 codec / 客户端映射 / Worker 映射）。
 // 这套断言曾抓到「压缩后主题丢失书架背景、阅读背景和轮播图」的真凶，所以它
 // 必须跟着每次部署一起跑，不能只躺在仓库里当一次性脚本。
-for (const script of ["scripts/test-compress-references.mjs", "scripts/test-library-maintenance.mjs", "scripts/test-baidu-backup.mjs", "scripts/test-abort-signal-compat.mjs"]) {
+for (const script of ["scripts/test-compress-references.mjs", "scripts/test-library-maintenance.mjs", "scripts/test-baidu-backup.mjs", "scripts/test-abort-signal-compat.mjs", "scripts/test-baidu-multi-backup.mjs"]) {
   const result = spawnSync(process.execPath, [path.join(root, script)], {encoding: "utf8"});
   if (result.status !== 0) errors.push(`${script} 回归测试失败：\n${(result.stdout || result.stderr || "").trim()}`);
 }
@@ -110,6 +110,7 @@ const [workerEntry, workerApi] = await Promise.all([
 ]);
 if (!workerEntry.includes('from "../pages/worker-api.js"') || !workerEntry.includes("export {default}")) errors.push("worker/worker.js 未复用 pages/worker-api.js，独立 Worker 接口会分叉");
 if (!workerApi.includes("const index = data.records.findIndex(item => item.kind === \"theme\"")) errors.push("pages/worker-api.js 百度备份写回仍能因并发版本冲突把成功记录写成未备份");
+if (!workerApi.includes("20 * (attempt + 1) + Math.floor(Math.random() * 25)")) errors.push("pages/worker-api.js 的 ETag 乐观锁重试缺少退避+抖动，多主题并发备份写回会大面积 409");
 for (const route of ['"/api/library" && request.method === "DELETE"', '"/api/private/repack"', '"/api/private/directory"', '"/api/private/seal"', '"/api/backup/123"', '"/api/backup/123/verify"', '"/api/backup/123/list"', '"/api/backup/123/result"', '"/api/jobs"', '"/api/download" && request.method === "GET"']) {
   if (!workerApi.includes(route)) errors.push(`pages/worker-api.js 缺少关键路由：${route}`);
 }

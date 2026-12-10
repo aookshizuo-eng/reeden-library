@@ -32,13 +32,18 @@ async function loadLibraryIndex(env) {
   return {data,etag:saved?.etag};
 }
 async function mutateLibraryIndex(env, change) {
-  for (let attempt=0;attempt<6;attempt++) {
+  // 多主题原包备份会并发写回：一批若干主题的 /result 同时到达，或多设备同时备份。
+  // ETag 乐观锁撞车后必须退避+抖动，否则无退避的连续重试会互相踩踏——实测 8 个
+  // 并发写回时旧逻辑（6 次无退避）有 2 个耗尽重试返回 409，表现为「上传成功却没备份」。
+  for (let attempt=0;attempt<10;attempt++) {
     const current = await loadLibraryIndex(env);
     if (current.data.maintenance?.until > Date.now()) throw problem(423,'资源库正在核对清理，请稍后重试；本地任务已保留');
     const value = await change(current.data);
     current.data.revision = crypto.randomUUID();current.data.updated_at = new Date().toISOString();
     const saved = await env.ASSETS.put(LIBRARY_INDEX_KEY,JSON.stringify(current.data),{onlyIf:current.etag?{etagMatches:current.etag}:{etagDoesNotMatch:'*'},httpMetadata:{contentType:'application/json'},customMetadata:{maintenance_until:'0'}});
     if (saved !== null) return value;
+    // 递增退避 + 随机抖动，错开并发写回的重试节奏；单次写回最坏约多等几百毫秒。
+    if (attempt < 9) await new Promise(resolve => setTimeout(resolve, 20 * (attempt + 1) + Math.floor(Math.random() * 25)));
   }
   throw problem(409,'其他设备正在修改资源库，请稍后重试；本地任务已保留');
 }
