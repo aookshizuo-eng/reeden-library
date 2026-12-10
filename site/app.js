@@ -973,6 +973,10 @@ function pauseCurrentTransfer(){
 // outer signal，于是命中 AbortSignal.any 分支——请求还没发出就整批失败，真实
 // 错误又被通用失败处理器套成误导文案。这里用 AbortController +
 // setTimeout 组合出等价能力，不依赖这两个较新的 API。
+// 加密主题重封：大配置的 base64 上传 + Worker 解密清单/重映射哈希/重建目录是
+// CPU+网络混合操作，43 MB 主题实测会超过 transferFetch 默认的 45 秒。这类请求
+// 与备份上传（300s）、R2 读原包（180s）同属重操作，单独放宽到 3 分钟。
+const PRIVATE_WORKER_TIMEOUT = 180000;
 function deadlineSignal(timeout, outer){
   const controller=new AbortController();
   const reason=new DOMException('请求超时','TimeoutError');
@@ -1178,7 +1182,7 @@ function privatePlainIdentity(raw, from = 0) {
 async function privateDirectory(prefix) {  const response = await transferFetch(apiUrl("/api/private/directory"), {
     method: "POST", headers: requestHeaders({"Content-Type": "application/json"}),
     body: JSON.stringify({prefix_base64: base64Bytes(prefix)}),
-  });
+  }, PRIVATE_WORKER_TIMEOUT);
   if (response.status === 404) return null; // older Worker: use the whole-package fallback
   const text = await response.text();
   let data = {}; try { data = text ? JSON.parse(text) : {}; } catch {}
@@ -1189,7 +1193,7 @@ async function privateSeal(prefix, replacements, configs) {
   const response = await transferFetch(apiUrl("/api/private/seal"), {
     method: "POST", headers: requestHeaders({"Content-Type": "application/json"}),
     body: JSON.stringify({prefix_base64: base64Bytes(prefix), replacements, configs}),
-  });
+  }, PRIVATE_WORKER_TIMEOUT);
   const text = await response.text();
   let data = {}; try { data = text ? JSON.parse(text) : {}; } catch {}
   if (!response.ok) throw new Error(`加密主题重封失败（${response.status}）：${data.error || text.slice(0, 160)}`);
@@ -1472,7 +1476,7 @@ async function compressPrivateRedLegacy(raw, codec, options = {}) {
   const response = await transferFetch(apiUrl("/api/private/repack"), {
     method: "POST", headers: requestHeaders({"Content-Type": "application/json"}),
     body: JSON.stringify({red_base64: base64Bytes(raw), replacements}),
-  });
+  }, PRIVATE_WORKER_TIMEOUT);
   const responseText = await response.text();
   let data = {}; try { data = responseText ? JSON.parse(responseText) : {}; } catch {}
   if (!response.ok) throw new Error(`加密主题重封失败（${response.status}）：${data.error || responseText.slice(0, 200)}`);

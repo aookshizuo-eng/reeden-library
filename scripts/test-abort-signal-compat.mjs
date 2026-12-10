@@ -100,4 +100,14 @@ assert.equal(unguardedUuid.length, 0, `仍有 ${unguardedUuid.length} 处无兜�
   assert.deepEqual([...copy.buf], [1, 2, 3], "TypedArray 应正确克隆");
 }
 
-console.log("PASS: 旧版 WebView 兼容性兜底（AbortSignal / structuredClone / Object.hasOwn / randomUUID）全部生效。");
+// 7) 加密主题重封超时：directory/seal/repack 三个接口的 transferFetch 必须传
+// PRIVATE_WORKER_TIMEOUT（3 分钟），不能用默认 45 秒——43MB 主题实测会超时。
+assert.ok(/const PRIVATE_WORKER_TIMEOUT\s*=\s*180000/.test(app), "缺少 PRIVATE_WORKER_TIMEOUT 常量（应为 180000ms）");
+for (const route of ["/api/private/directory", "/api/private/seal", "/api/private/repack"]) {
+  const idx = app.indexOf(`apiUrl("${route}")`);
+  assert.ok(idx >= 0, `找不到 ${route} 调用`);
+  const tail = app.slice(idx, idx + 400);
+  assert.ok(tail.includes("PRIVATE_WORKER_TIMEOUT"), `${route} 未放宽超时，大主题会 45 秒超时（截图 /api/private/seal）`);
+}
+
+console.log("PASS: 旧版 WebView 兼容兜底 + 加密主题重封超时放宽全部生效。");
