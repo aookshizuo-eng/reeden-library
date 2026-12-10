@@ -47,12 +47,39 @@ await p.route('**/api/backup/baidu/check', async route => {
   calls.push('check');
   return route.fulfill({status: 200, contentType: 'application/json', body: '{"ok":true,"exists":false,"matches":false}'});
 });
+// 原包必须走 begin → part → finish 分片双段直传：整包一次性 POST 会让 Worker 同时
+// 持有整包与分片副本，40MB+ 原包撞内存上限后平台回没有正文的 HTTP 503。
+let beginBody = null;
+await p.route('**/api/backup/baidu/begin', async route => {
+  beginBody = JSON.parse(route.request().postData() || '{}');
+  calls.push('begin:' + beginBody.name);
+  assert.equal(beginBody.md5?.length, 32, 'begin 必须带原包 MD5');
+  assert.ok(beginBody.size > 0, 'begin 必须带原包大小');
+  assert.ok(Array.isArray(beginBody.blocks) && beginBody.blocks.length >= 1, 'begin 必须带分片 MD5 列表');
+  const parts = Math.max(1, Math.ceil(beginBody.size / (4 * 1024 * 1024)));
+  assert.equal(beginBody.blocks.length, parts, '分片数量应与 4MB 切片一致');
+  return route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({ok: true, provider: 'baidu', reused: false, key: '/apps/RedGarden/Red-Garden-Backup/test.red', path: '/apps/RedGarden/Red-Garden-Backup/test.red', uploadid: 'up-test', parts, bytes: beginBody.size})});
+});
+await p.route('**/api/backup/baidu/part**', async route => {
+  const headers = route.request().headers();
+  calls.push('part:' + headers['x-baidu-partseq']);
+  assert.equal(headers['x-baidu-uploadid'], 'up-test', '分片必须带上 begin 返回的 uploadid');
+  assert.ok(Number(headers['x-baidu-partseq']) >= 0, '分片必须带 partseq');
+  assert.ok(decodeURIComponent(headers['x-baidu-path']).startsWith('/apps/'), '分片路径必须是网盘应用目录');
+  const size = Buffer.from(route.request().postDataBuffer() || []).length;
+  assert.ok(size > 0 && size <= 4 * 1024 * 1024, '单片不得超过 4MB');
+  return route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({ok: true, partseq: Number(headers['x-baidu-partseq']), bytes: size, md5: 'b'.repeat(32)})});
+});
+await p.route('**/api/backup/baidu/finish', async route => {
+  const body = JSON.parse(route.request().postData() || '{}');
+  calls.push('finish:' + body.uploadid);
+  assert.equal(body.uploadid, 'up-test', 'finish 必须复用同一个 uploadid');
+  assert.equal(body.blocks.length, beginBody.blocks.length, 'finish 的分片数与 begin 一致');
+  return route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({ok: true, provider: 'baidu', key: '/apps/RedGarden/Red-Garden-Backup/test.red', path: '/apps/RedGarden/Red-Garden-Backup/test.red', fs_id: 'fs-test', bytes: body.size, verified: true})});
+});
 await p.route('**/api/backup/baidu/upload', async route => {
   calls.push('upload:' + route.request().headers()['x-baidu-filename']);
-  const header = route.request().headers();
-  assert.equal(header['x-baidu-md5']?.length, 32, '上传请求必须带原包 MD5');
-  assert.ok(Number(header['x-baidu-size']) > 0, '上传请求必须带原包大小');
-  return route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({ok: true, provider: 'baidu', key: '/apps/RedGarden/Red-Garden-Backup/test.red', bytes: Number(header['x-baidu-size'])})});
+  return route.fulfill({status: 500, contentType: 'application/json', body: '{"ok":false,"error":"不应再整包上传"}'});
 });
 await p.route('**/api/backup/123/**', async route => { calls.push('123:' + route.request().url()); return route.fulfill({status: 500, contentType: 'application/json', body: '{"ok":false,"error":"123 不应被调用"}'}); });
 try {
@@ -96,7 +123,10 @@ try {
   assert.equal(state.error, '');
   assert.deepEqual(errors, []);
   assert.equal(calls.filter(item => item.startsWith('123:')).length, 0, '123 接口必须零调用');
-  assert.ok(calls.includes('check') && calls.some(item => item.startsWith('upload:')), '必须走百度查重与上传');
+  assert.ok(calls.some(item => item.startsWith('begin:')), '必须走百度分片开始（begin）');
+  assert.ok(calls.filter(item => item.startsWith('part:')).length === beginBody.blocks.length, '每一片都必须真的上传');
+  assert.ok(calls.some(item => item.startsWith('finish:')), '必须调用 finish 建文件');
+  assert.equal(calls.filter(item => item.startsWith('upload:')).length, 0, '不得再走整包上传接口');
   console.log('PASS: 浏览器导入走百度备份，结果写回 original_baidu，123 接口零调用。');
 } finally {
   await browser.close(); server.close();

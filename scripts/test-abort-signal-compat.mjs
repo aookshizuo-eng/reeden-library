@@ -123,4 +123,20 @@ const workerApiForSeal = await readFile(new URL("../pages/worker-api.js", import
 assert.ok(/configMeta\.set\(item\.path, \{length, sha256: sha\}\)/.test(workerApiForSeal), "Worker 未支持只登记长度与 sha256 的 mapped 配置");
 assert.ok(!/const configByPath = new Map\(\)/.test(workerApiForSeal), "Worker 仍在要求 mapped 配置上传字节");
 
-console.log("PASS: 旧版 WebView 兼容兜底 + 加密主题重封超时放宽 + 大配置元数据重封全部生效。");
+// 9) 原包备份必须分片双段直传，不能再把整包塞进一个 POST：
+// 40MB+ 时 Worker 同时持有整包与分片副本，会撞内存上限回一条没有正文的 503，
+// 前端只能显示「百度上传失败（HTTP 503）」；整包两段串行也明显更慢。
+assert.ok(app.includes("async function baiduBackupRequest("), "缺少 baiduBackupRequest 瞬时故障重试封装");
+assert.ok(!app.includes("apiUrl('/api/backup/baidu/upload')"), "客户端仍在整包 POST 上传原包，大文件会撞 Worker 内存上限并 503");
+assert.ok(app.includes("/api/backup/baidu/begin") && app.includes("/api/backup/baidu/part") && app.includes("/api/backup/baidu/finish"), "客户端未使用 begin/part/finish 分片上传");
+assert.ok(app.includes("上传原包到百度网盘（${finished}/${parts} 片）"), "分片上传缺少进度显示，大原包会被误认为卡死");
+assert.ok(/chunkSize=4\*1024\*1024/.test(app.replace(/\s+/g, "")), "分片大小必须与 Worker 的 4MB 对齐");
+assert.ok(/mapConcurrent\(Array\.from\(\{length:parts\},\(_,index\)=>index\),4,/.test(app.replace(/\s+/g, "")), "分片并发应为 4 路");
+for (const route of ['"/api/backup/baidu/begin"', '"/api/backup/baidu/part"', '"/api/backup/baidu/finish"']) {
+  assert.ok(workerApiForSeal.includes(`path === ${route}`), `Worker 缺少分片上传路由 ${route}`);
+}
+assert.ok(workerApiForSeal.includes("X-Baidu-Path,X-Baidu-Partseq"), "CORS 白名单缺少百度分片头，跨域（APK/GitHub Pages）预检会失败");
+assert.ok(workerApiForSeal.includes("分片超过 4 MB 上限"), "Worker 未限制单分片大小");
+assert.ok(workerApiForSeal.includes("remotePath.startsWith(\"/apps/\")"), "Worker 未限制分片写入路径，可越界写 /apps 之外");
+
+console.log("PASS: 旧版 WebView 兼容兜底 + 加密主题重封超时放宽 + 大配置元数据重封 + 原包分片双段直传全部生效。");

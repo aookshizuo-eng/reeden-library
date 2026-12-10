@@ -61,6 +61,8 @@ for (const marker of ["function primeBaiduAuthorize", "function syncBaiduAuthori
     "function batchImportCategories", "function withBatchCategories", "batchImportCategory",
     "function deadlineSignal(", "if(deadline.timedOut())throw new Error(`连接超时", "${backupProviderLabel()}备份连接异常", "const backupLabel=backupProviderLabel()", "failedCount", "function cloneSnapshot(", "function uid(", "typeof Object.hasOwn === \"function\"",
     "async function privateSha256Hex(", "configs.push({path, mapped: true, sha256: item.sha256, length: item.bytes.length})",
+    "async function baiduBackupRequest(", "/api/backup/baidu/begin", "/api/backup/baidu/part", "/api/backup/baidu/finish",
+    "上传原包到百度网盘（${finished}/${parts} 片）",
     "categories: withBatchCategories(", "tags: withBatchCategories([])", "{ value: \"titleStyle\", label: \"标题样式\"",
     "function setFontPreviewState", "function failFontPreview", "function retryFontPreview", "data-font-retry", "font-specimen-note"]) {
   if (!app.includes(marker)) errors.push(`前端缺少关键回归标记：${marker}`);
@@ -71,6 +73,9 @@ for (const stale of ["无法连接 123 备份接口", "123 备份待重试", "12
   if (app.includes(stale)) errors.push(`备份链路仍残留误导的 123 文案：${stale}`);
 }
 if (app.includes("AbortSignal.any([outer,timer])")) errors.push("transferFetch 仍直接调用 AbortSignal.any，旧版 Android WebView 会抛 TypeError 导致百度备份全批失败");
+// 原包必须分片双段直传：整包 POST 会让 Worker 同时持有整包与分片副本，40MB+ 撞
+// 内存上限后平台回没有正文的 503（界面只显示「百度上传失败（HTTP 503）」）。
+if (app.includes("apiUrl('/api/backup/baidu/upload')")) errors.push("客户端仍在整包 POST 上传原包，大文件会 503 且上传明显更慢");
 for (const id of ["fontList", "fontCount", "fontEmpty", "themeAuthorFilter", "downloadSelectedTheme", "downloadSelectedFont", "downloadSelectedAsset", "queueForLater", "resumeStagedJobs", "pan123BackupToken", "verifyPan123Backup", "listPan123Backup", "verifyPan123Write", "pan123BackupList", "autoResumeQueue", "compressionPresetGroup", "compressionCustomFields", "compressionQuality", "compressionMaxEdge", "compressionQualityDown", "compressionQualityUp", "compressionQualityValue", "compressionGifColors", "compressionReader", "compressionIconLossless", "transferProgress", "transferProgressTitle", "transferProgressCount", "transferProgressBar", "transferProgressStage", "transferProgressCurrent", "cleanupDialog", "cleanupList", "cleanupConfirm", "cleanupCancel", "cleanupSelectAll", "cleanupSummary", "localCleanupEnabled", "localCleanupHint", "closeCleanupDialog", "themeDensity", "themeSearchInput", "themeAuthorFilter", "themeDialog", "themeDialogBody", "closeThemeDialog", "pan123WebLogin", "pan123WebLoginHint", "pan123QuickLogin", "pan123QuickLoginButton", "pan123PasteToken", "mobileMore", "moreRuntimeMode", "moreJobCount", "themeCategoryFilter", "pendingList", "bulkCategoryTheme", "bulkCategoryDialog", "bulkCategoryPicks", "bulkCategoryInput", "bulkCategoryApply", "bulkCategoryAdd", "closeBulkCategory", "bulkCategoryCancel", "bulkAuthorTheme", "bulkBackup123Theme", "baiduAuthCode", "baiduConnect", "baiduBackupStatus", "baiduAuthCode", "baiduConnect", "baiduBackupStatus", "rebackupInput", "bulkReselectTheme", "bulkAuthorDialog", "bulkAuthorSub", "bulkAuthorInput", "bulkAuthorApply", "bulkAuthorCancel", "closeBulkAuthor"]) {
   if (!html.includes(`id=\"${id}\"`)&&!ui.includes(`id=\"${id}\"`)&&!sharedIds.has(id)) errors.push(`页面结构回归检查失败：缺少 #${id}`);
 }
@@ -99,7 +104,7 @@ for (const script of ["scripts/remote-import.mjs", "scripts/test-baidu-backup-re
 // 压缩引用映射的规则必须三处一致（浏览器 codec / 客户端映射 / Worker 映射）。
 // 这套断言曾抓到「压缩后主题丢失书架背景、阅读背景和轮播图」的真凶，所以它
 // 必须跟着每次部署一起跑，不能只躺在仓库里当一次性脚本。
-for (const script of ["scripts/test-compress-references.mjs", "scripts/test-library-maintenance.mjs", "scripts/test-baidu-backup.mjs", "scripts/test-abort-signal-compat.mjs", "scripts/test-baidu-multi-backup.mjs"]) {
+for (const script of ["scripts/test-compress-references.mjs", "scripts/test-library-maintenance.mjs", "scripts/test-baidu-backup.mjs", "scripts/test-baidu-chunked-upload.mjs", "scripts/test-abort-signal-compat.mjs", "scripts/test-baidu-multi-backup.mjs"]) {
   const result = spawnSync(process.execPath, [path.join(root, script)], {encoding: "utf8"});
   if (result.status !== 0) errors.push(`${script} 回归测试失败：\n${(result.stdout || result.stderr || "").trim()}`);
 }
@@ -113,6 +118,12 @@ if (!workerEntry.includes('from "../pages/worker-api.js"') || !workerEntry.inclu
 if (!workerApi.includes("const index = data.records.findIndex(item => item.kind === \"theme\"")) errors.push("pages/worker-api.js 百度备份写回仍能因并发版本冲突把成功记录写成未备份");
 if (!workerApi.includes("20 * (attempt + 1) + Math.floor(Math.random() * 25)")) errors.push("pages/worker-api.js 的 ETag 乐观锁重试缺少退避+抖动，多主题并发备份写回会大面积 409");
 if (!workerApi.includes("configMeta.set(item.path, {length, sha256: sha})")) errors.push("pages/worker-api.js 重封仍在要求 mapped 大配置上传字节，40MB 主题会报「配置资源过大」");
+// 原包上传必须是 begin/part/finish 三步：整包一次性进 Worker 会撞内存上限回 503。
+for (const piece of ["async function baiduPrecreateUpload", "async function baiduUploadChunk", "async function baiduCreateFile",
+  'path === "/api/backup/baidu/begin"', 'path === "/api/backup/baidu/part"', 'path === "/api/backup/baidu/finish"',
+  "X-Baidu-Uploadid,X-Baidu-Path,X-Baidu-Partseq", "分片超过 4 MB 上限"]) {
+  if (!workerApi.includes(piece)) errors.push(`pages/worker-api.js 缺少分片双段直传实现：${piece}`);
+}
 for (const route of ['"/api/library" && request.method === "DELETE"', '"/api/private/repack"', '"/api/private/directory"', '"/api/private/seal"', '"/api/backup/123"', '"/api/backup/123/verify"', '"/api/backup/123/list"', '"/api/backup/123/result"', '"/api/jobs"', '"/api/download" && request.method === "GET"']) {
   if (!workerApi.includes(route)) errors.push(`pages/worker-api.js 缺少关键路由：${route}`);
 }

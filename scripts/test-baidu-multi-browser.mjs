@@ -44,12 +44,30 @@ const p = await context.newPage(); p.on('pageerror', e => errors.push(e.message)
 const uploads = [], checks = [];
 await p.route('**/api/backup/baidu/status', route => route.fulfill({status: 200, contentType: 'application/json', body: '{"ok":true,"connected":true,"name":"会员账号","expires_at":4102444800000}'}));
 await p.route('**/api/backup/baidu/check', route => { checks.push(1); return route.fulfill({status: 200, contentType: 'application/json', body: '{"ok":true,"exists":false,"matches":false}'}); });
-await p.route('**/api/backup/baidu/upload', route => {
-  const header = route.request().headers(), name = decodeURIComponent(header['x-baidu-filename'] || '');
+// 分片双段直传：begin 决定 uploadid 与片数，part 逐片上传，finish 建文件。
+await p.route('**/api/backup/baidu/begin', route => {
+  const body = JSON.parse(route.request().postData() || '{}'), name = String(body.name || '');
   uploads.push(name);
-  assert.equal(header['x-baidu-md5']?.length, 32, '上传请求必须带原包 MD5');
-  // 让每个上传带轻微延迟，制造多个主题写回的并发窗口。
-  return new Promise(resolve => setTimeout(() => resolve(route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({ok: true, provider: 'baidu', key: '/apps/RedGarden/Red-Garden-Backup/' + name, bytes: Number(header['x-baidu-size'])})})), 30));
+  assert.equal(body.md5?.length, 32, 'begin 必须带原包 MD5');
+  const parts = Math.max(1, Math.ceil(Number(body.size) / (4 * 1024 * 1024)));
+  assert.equal(body.blocks.length, parts, '分片数量应与 4MB 切片一致');
+  return route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({ok: true, provider: 'baidu', reused: false, key: '/apps/RedGarden/Red-Garden-Backup/' + name, path: '/apps/RedGarden/Red-Garden-Backup/' + name, uploadid: 'up-' + name, parts, bytes: Number(body.size)})});
+});
+await p.route('**/api/backup/baidu/part**', route => {
+  const headers = route.request().headers();
+  const partName = decodeURIComponent(headers['x-baidu-filename'] || '');
+  assert.equal(decodeURIComponent(headers['x-baidu-uploadid'] || ''), 'up-' + partName, '分片必须复用 begin 的 uploadid');
+  assert.ok(decodeURIComponent(headers['x-baidu-path'] || '').startsWith('/apps/'), '分片路径必须是网盘应用目录');
+  return route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({ok: true, partseq: Number(headers['x-baidu-partseq']), bytes: Buffer.from(route.request().postDataBuffer() || []).length, md5: 'c'.repeat(32)})});
+});
+await p.route('**/api/backup/baidu/finish', route => {
+  const body = JSON.parse(route.request().postData() || '{}'), name = String(body.name || '');
+  // 让建文件带轻微延迟，制造多个主题写回的并发窗口。
+  return new Promise(resolve => setTimeout(() => resolve(route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({ok: true, provider: 'baidu', key: '/apps/RedGarden/Red-Garden-Backup/' + name, path: '/apps/RedGarden/Red-Garden-Backup/' + name, fs_id: 'fs-' + name, bytes: Number(body.size), verified: true})})), 30));
+});
+await p.route('**/api/backup/baidu/upload', route => {
+  uploads.push('整包上传:' + route.request().headers()['x-baidu-filename']);
+  return route.fulfill({status: 500, contentType: 'application/json', body: '{"ok":false,"error":"不应再整包上传"}'});
 });
 await p.route('**/api/backup/123/**', route => route.fulfill({status: 500, contentType: 'application/json', body: '{"ok":false,"error":"123 不应被调用"}'}));
 const names = ['多包备份A', '多包备份B', '多包备份C', '多包备份D'];

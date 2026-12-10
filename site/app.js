@@ -1833,13 +1833,61 @@ async function backupOriginalToBaidu(record,codec,inMemoryBytes){
   const blocks=[];
   for(let index=0;index<parts;index++)blocks.push(codec.md5Hex(bytes.subarray(index*chunkSize,Math.min(bytes.length,(index+1)*chunkSize))));
   transferStage('上传原包到百度网盘',record.name||record.id);
-  const response=await transferFetch(apiUrl('/api/backup/baidu/upload'),{
-    method:'POST',headers:requestHeaders({'Content-Type':'application/octet-stream','X-Baidu-Filename':encodeURIComponent(fileName),'X-Baidu-Size':String(bytes.length),'X-Baidu-MD5':md5,'X-Baidu-SHA256':sha256,'X-Baidu-Blocks':JSON.stringify(blocks),'X-Baidu-Folder':encodeURIComponent(baiduBackupFolder())}),body:bytes
-  },300000);
-  const result=await response.json().catch(()=>({}));
-  if(!response.ok||!result.ok)throw new Error(result.error||`百度上传失败（HTTP ${response.status}）`);
+  // 分片并行双段直传：整包一次性 POST 会让 Worker 同时持有整包与分片副本，
+  // 40MB+ 原包容易撞上 Workers 的内存上限，平台直接回一条没有正文的 503
+  // （界面只能显示「百度上传失败（HTTP 503）」）；两段链路串行也慢得多。
+  // 拆成 4MB 分片后，每段都是独立请求，浏览器与 Worker 同时 4 路并行。
+  const began=await baiduBackupRequest('/api/backup/baidu/begin',{method:'POST',headers:requestHeaders({'Content-Type':'application/json'}),body:JSON.stringify({name:fileName,size:bytes.length,md5,blocks,folder:baiduBackupFolder()})},60000);
+  if(began.reused){
+    const existing={ok:true,provider:'baidu',key:began.key,fileId:String(began.fs_id||''),bytes:Number(began.bytes)||bytes.length,sha256,reused:true,verified:true};
+    await persistPan123BackupResult(record,md5,existing);return existing;
+  }
+  const remotePath=String(began.path||'');
+  // return_type=2 表示百度已判定整包秒传（分片全部命中），不必再传字节。
+  const finalBlocks=[...blocks];
+  if(Number(began.parts)>0){
+    let finished=0;
+    await mapConcurrent(Array.from({length:parts},(_,index)=>index),4,async index=>{
+      const chunk=bytes.subarray(index*chunkSize,Math.min(bytes.length,(index+1)*chunkSize));
+      const part=await baiduBackupRequest(`/api/backup/baidu/part?uploadid=${encodeURIComponent(began.uploadid)}&partseq=${index}`,{
+        method:'POST',headers:requestHeaders({'Content-Type':'application/octet-stream','X-Baidu-Uploadid':encodeURIComponent(began.uploadid),'X-Baidu-Path':encodeURIComponent(remotePath),'X-Baidu-Filename':encodeURIComponent(fileName),'X-Baidu-Partseq':String(index)}),body:chunk
+      },120000);
+      if(part.md5)finalBlocks[index]=String(part.md5);
+      finished++;
+      // 让进度里看得到片数在走，避免大原包被误当成卡死。
+      if(!transferController?.signal.aborted)transferStage(`上传原包到百度网盘（${finished}/${parts} 片）`,record.name||record.id);
+    });
+  }
+  const result=await baiduBackupRequest('/api/backup/baidu/finish',{method:'POST',headers:requestHeaders({'Content-Type':'application/json'}),body:JSON.stringify({name:fileName,size:bytes.length,md5,sha256,blocks:finalBlocks,uploadid:began.uploadid,path:remotePath})},120000,{retryNetwork:false});
   await persistPan123BackupResult(record,md5,result);
   return result;
+}
+// 百度备份的 API 调用统一走这里：5xx/429/408 与网络超时都是平台或网盘侧的瞬时故障，
+// 各步骤都幂等（begin 命中同名同大小直接复用、分片按 partseq 覆盖、finish 用 uploadid），
+// 重试比让整个主题失败更划算；4xx 业务错误重试无用，立刻抛出并保留真实原因。
+async function baiduBackupRequest(path,options,timeout,{retryNetwork=true}={}){
+  let lastError=null;
+  for(let attempt=0;attempt<3;attempt++){
+    try{
+      const response=await transferFetch(apiUrl(path),options,timeout);
+      const data=await response.json().catch(()=>({}));
+      if(response.ok&&data.ok)return data;
+      const message=data.error||`百度备份服务暂时不可用（HTTP ${response.status}），原包已保留，稍后重试即可`;
+      if(!(response.status>=500||response.status===429||response.status===408)){
+        const fatal=new Error(message);fatal.fatal=true;throw fatal;
+      }
+      lastError=new Error(message);
+    }catch(error){
+      if(error?.fatal)throw error;
+      if(transferController?.signal.aborted)throw error;
+      // 建文件一旦在网络上失联，重发可能多出一份文件；这种情况交给用户重试，
+      // 下次 begin 会按「同名+同大小」直接复用，本来就幂等。
+      if(!retryNetwork)throw error;
+      lastError=error instanceof Error?error:new Error(String(error));
+    }
+    await new Promise(resolve=>setTimeout(resolve,500*(attempt+1)+Math.random()*400));
+  }
+  throw lastError||new Error('百度备份请求未完成，原包已保留，稍后重试即可');
 }
 async function backupOriginalTo123(record,codec,inMemoryBytes,context){
   if(backupProvider()==='baidu'){

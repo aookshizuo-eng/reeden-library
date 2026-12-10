@@ -139,7 +139,9 @@ function corsHeaders(request, env) {
   return {
     "Access-Control-Allow-Origin": origin,
     "Access-Control-Allow-Methods": "GET,HEAD,PUT,POST,PATCH,DELETE,OPTIONS",
-    "Access-Control-Allow-Headers": "Authorization,Content-Type,Content-Length,X-Content-SHA256,X-Pan123-Token,X-Pan123-Folder,X-Pan123-Filename,X-Pan123-Etag,If-None-Match,Range,If-Range",
+    // 百度备份用一组自定义头传元数据。GitHub Pages/APK 访问 pages.dev 是跨域，
+    // 这些头不在白名单里预检会直接失败，表现为「请求没发出去就报网络错误」。
+    "Access-Control-Allow-Headers": "Authorization,Content-Type,Content-Length,X-Content-SHA256,X-Pan123-Token,X-Pan123-Folder,X-Pan123-Filename,X-Pan123-Etag,X-Baidu-Filename,X-Baidu-Size,X-Baidu-MD5,X-Baidu-SHA256,X-Baidu-Blocks,X-Baidu-Folder,X-Baidu-Uploadid,X-Baidu-Path,X-Baidu-Partseq,If-None-Match,Range,If-Range",
     "Access-Control-Expose-Headers": "ETag,X-Content-SHA256,Content-Disposition,Content-Length,Content-Range,Accept-Ranges",
     "Access-Control-Max-Age": "600",
     Vary: "Origin",
@@ -1618,6 +1620,69 @@ function baiduWriteRoute(request, env, label) {
   if (!checkWriteToken(request, env)) return json({error: `${label}需要 SYNC_WRITE_TOKEN`}, 401, request, env, {"WWW-Authenticate": "Bearer"});
   return null;
 }
+// 原包上传拆成 begin / part / finish 三步。整包一次性 POST 给 Worker 时，Worker 要
+// 同时持有整包字节与分片 Blob 副本，40MB+ 原包很容易撞上 Workers 的内存上限——平台
+// 直接返回一条没有正文的 503，前端只能显示「百度上传失败（HTTP 503）」；而且浏览器 →
+// Cloudflare → 百度两段串行，速度被最长的一段拖住。拆成 4MB 分片后每段都是独立请求，
+// 双段同时 4 路并行，既不会撑爆内存，也快得多。
+async function baiduPrecreateUpload(env, request, {name, size, md5, blocks}, fetchImpl) {
+  let accessToken = await baiduAccessToken(env, fetchImpl);
+  const dir = await baiduRemoteDir(env, request, accessToken, fetchImpl), path = `${dir}/${name}`;
+  await baiduEnsureDir(dir, accessToken, fetchImpl);
+  const found = await baiduFindFile(dir, name, accessToken, fetchImpl);
+  if (found && Number(found.size) === size) return {reused: true, accessToken, dir, path, item: found};
+  const fields = {path, size: String(size), isdir: "0", block_list: JSON.stringify(blocks), rtype: "2",
+    autoinit: "1", "content-md5": md5, local_ctime: Math.floor(Date.now() / 1000), local_mtime: Math.floor(Date.now() / 1000)};
+  const precreateUrl = token => `${BAIDU_FILE_API}?${new URLSearchParams({method: "precreate", access_token: token})}`;
+  const post = token => baiduFetch(precreateUrl(token), {method: "POST", headers: {"User-Agent": "pan.baidu.com", "Content-Type": "application/x-www-form-urlencoded"}, body: baiduForm(fields)}, fetchImpl)
+    .then(response => baiduResponseJson(response, "百度预上传"));
+  let precreate;
+  try {
+    precreate = await post(accessToken);
+  } catch (error) {
+    // 令牌在长批次中途过期时，上游会回 401/31034；刷新一次再试，避免整批误停。
+    if (!/401|31034|过期|expired/i.test(error.message)) throw error;
+    accessToken = await baiduAccessToken(env, fetchImpl, true);
+    precreate = await post(accessToken);
+  }
+  const uploadid = String(precreate.uploadid || "");
+  if (!uploadid) throw problem(502, "百度预上传未返回 uploadid");
+  return {reused: false, accessToken, dir, path, uploadid, returnType: Number(precreate.return_type) || 0};
+}
+async function baiduUploadChunk({accessToken, path, name, uploadid, partseq, bytes, fetchImpl}) {
+  const query = new URLSearchParams({method: "upload", access_token: accessToken, type: "tmpfile", path, uploadid, partseq: String(partseq)});
+  const label = `百度分片上传 ${partseq + 1}`;
+  let lastError = null;
+  // 分片是独立请求，百度在高峰期会回 503/429/408；重试一片比整包重传便宜得多。
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let response, text;
+    try {
+      const form = new FormData();
+      form.set("file", new Blob([bytes], {type: "application/octet-stream"}), name);
+      response = await baiduFetch(`${BAIDU_UPLOAD_API}?${query}`, {method: "POST", headers: {"User-Agent": "pan.baidu.com"}, body: form}, fetchImpl, 60000);
+      text = await response.text();
+    } catch (error) {
+      lastError = error instanceof Error ? error : new Error(String(error));
+      await new Promise(resolve => setTimeout(resolve, 400 * (attempt + 1) + Math.random() * 200));
+      continue;
+    }
+    let data = null;
+    try { data = JSON.parse(text); } catch {}
+    const errno = Number(data?.errno ?? data?.error_code ?? 0);
+    if (response.ok && data && errno === 0) return data;
+    lastError = problem(502, `${label}失败（${errno || response.status}）：${String(data?.error_msg || data?.error_description || text.slice(0, 160))}`);
+    // 只有平台/网盘侧的瞬时故障才值得重试；业务错误（参数、权限、目录）重试无用。
+    if (!(response.status >= 500 || response.status === 429 || response.status === 408 || errno === -1 || errno === -3)) throw lastError;
+    await new Promise(resolve => setTimeout(resolve, 400 * (attempt + 1) + Math.random() * 200));
+  }
+  throw lastError || problem(502, `${label}失败`);
+}
+async function baiduCreateFile({accessToken, path, size, uploadid, blocks, fetchImpl}) {
+  const fields = {path, size: String(size), isdir: "0", block_list: JSON.stringify(blocks), uploadid, rtype: "2",
+    local_ctime: Math.floor(Date.now() / 1000), local_mtime: Math.floor(Date.now() / 1000), mode: "3"};
+  const query = new URLSearchParams({method: "create", access_token: accessToken});
+  return baiduResponseJson(await baiduFetch(`${BAIDU_FILE_API}?${query}`, {method: "POST", headers: {"User-Agent": "pan.baidu.com", "Content-Type": "application/x-www-form-urlencoded"}, body: baiduForm(fields)}, fetchImpl), "百度创建文件");
+}
 async function baiduRoutes(request, env, url, fetchImpl) {
   const path = url.pathname, method = request.method;
   if (path === "/api/backup/baidu/config" && method === "GET") {
@@ -1698,6 +1763,52 @@ async function baiduRoutes(request, env, url, fetchImpl) {
       matches: Boolean(found && (!expected || Number(found.size) === expected)),
       item: found ? {path: found.path, fs_id: String(found.fs_id || ""), size: Number(found.size) || 0, md5: String(found.md5 || "")} : null}, 200, request, env);
   }
+  if (path === "/api/backup/baidu/begin" && method === "POST") {
+    const denied = baiduWriteRoute(request, env, "百度原包备份"); if (denied) return denied;
+    const config = baiduConfig(env); if (!config.configured) baiduNeedConfig();
+    let payload; try { payload = await request.json(); } catch { return json({error: "上传参数不是有效 JSON"}, 400, request, env); }
+    const name = String(payload?.name || "").trim(), size = Number(payload?.size);
+    const md5 = String(payload?.md5 || "").toLowerCase();
+    const blocks = Array.isArray(payload?.blocks) ? payload.blocks.map(item => String(item).toLowerCase()) : [];
+    if (!name || /[\/\\]/.test(name)) return json({error: "文件名无效"}, 400, request, env);
+    if (!/^[a-f0-9]{32}$/.test(md5)) return json({error: "缺少有效的 MD5 校验值"}, 400, request, env);
+    const parts = Math.max(1, Math.ceil(size / BAIDU_BLOCK_SIZE));
+    if (!size || blocks.length !== parts || !blocks.every(item => /^[a-f0-9]{32}$/.test(item))) return json({error: `分片校验值数量应为 ${parts}`}, 400, request, env);
+    const prepared = await baiduPrecreateUpload(env, request, {name, size, md5, blocks}, fetchImpl);
+    if (prepared.reused) return json({ok: true, provider: "baidu", reused: true, key: prepared.path, path: prepared.path,
+      fs_id: String(prepared.item?.fs_id || ""), bytes: size, md5, uploadid: "", parts: 0, return_type: 0}, 200, request, env);
+    return json({ok: true, provider: "baidu", reused: false, key: prepared.path, path: prepared.path, bytes: size, md5,
+      uploadid: prepared.uploadid, return_type: prepared.returnType, parts: prepared.returnType === 2 ? 0 : parts}, 200, request, env);
+  }
+  if (path === "/api/backup/baidu/part" && method === "POST") {
+    const denied = baiduWriteRoute(request, env, "百度原包备份"); if (denied) return denied;
+    const config = baiduConfig(env); if (!config.configured) baiduNeedConfig();
+    const uploadid = headerText(request.headers.get("X-Baidu-Uploadid")).trim();
+    const remotePath = headerText(request.headers.get("X-Baidu-Path")).trim();
+    const name = headerText(request.headers.get("X-Baidu-Filename")).trim() || remotePath.split("/").pop() || "part";
+    const partseq = Number(request.headers.get("X-Baidu-Partseq"));
+    if (!uploadid || !remotePath.startsWith("/apps/") || !Number.isInteger(partseq) || partseq < 0) return json({error: "分片参数无效"}, 400, request, env);
+    const bytes = new Uint8Array(await request.arrayBuffer());
+    if (!bytes.length) return json({error: "分片内容为空"}, 400, request, env);
+    if (bytes.length > BAIDU_BLOCK_SIZE) return json({error: "分片超过 4 MB 上限"}, 400, request, env);
+    const accessToken = await baiduAccessToken(env, fetchImpl);
+    const uploaded = await baiduUploadChunk({accessToken, path: remotePath, name, uploadid, partseq, bytes, fetchImpl});
+    return json({ok: true, partseq, bytes: bytes.length, md5: String(uploaded.md5 || "")}, 200, request, env);
+  }
+  if (path === "/api/backup/baidu/finish" && method === "POST") {
+    const denied = baiduWriteRoute(request, env, "百度原包备份"); if (denied) return denied;
+    const config = baiduConfig(env); if (!config.configured) baiduNeedConfig();
+    let payload; try { payload = await request.json(); } catch { return json({error: "上传参数不是有效 JSON"}, 400, request, env); }
+    const size = Number(payload?.size), uploadid = String(payload?.uploadid || ""), remotePath = String(payload?.path || "");
+    const sha256 = String(payload?.sha256 || "").toLowerCase();
+    const blocks = Array.isArray(payload?.blocks) ? payload.blocks.map(item => String(item).toLowerCase()) : [];
+    if (!size || !uploadid || !remotePath.startsWith("/apps/")) return json({error: "上传会话参数无效"}, 400, request, env);
+    if (blocks.length !== Math.max(1, Math.ceil(size / BAIDU_BLOCK_SIZE)) || !blocks.every(item => /^[a-f0-9]{32}$/.test(item))) return json({error: "分片校验值数量不匹配"}, 400, request, env);
+    const accessToken = await baiduAccessToken(env, fetchImpl);
+    const created = await baiduCreateFile({accessToken, path: remotePath, size, uploadid, blocks, fetchImpl});
+    return json({ok: true, provider: "baidu", key: String(created.path || remotePath), path: String(created.path || remotePath),
+      fs_id: String(created.fs_id || ""), bytes: size, sha256, reused: false, verified: Boolean(created.fs_id)}, 200, request, env);
+  }
   if (path === "/api/backup/baidu/upload" && method === "POST") {
     const denied = baiduWriteRoute(request, env, "百度原包备份"); if (denied) return denied;
     const config = baiduConfig(env); if (!config.configured) baiduNeedConfig();
@@ -1714,30 +1825,13 @@ async function baiduRoutes(request, env, url, fetchImpl) {
     const expectedParts = Math.max(1, Math.ceil(size / BAIDU_BLOCK_SIZE));
     const validBlocks = Array.isArray(blocks) && blocks.length === expectedParts && blocks.every(item => /^[a-f0-9]{32}$/.test(String(item)));
     if (!validBlocks) return json({error: `分片校验值数量应为 ${expectedParts}`}, 400, request, env);
-    const accessToken0 = await baiduAccessToken(env, fetchImpl);
-    const dir = await baiduRemoteDir(env, request, accessToken0, fetchImpl), remotePath = `${dir}/${name}`;
-    let accessToken = accessToken0;
-    await baiduEnsureDir(dir, accessToken, fetchImpl);
-    const found = await baiduFindFile(dir, name, accessToken, fetchImpl);
-    if (found && Number(found.size) === size) {
-      return json({ok: true, provider: "baidu", key: remotePath, path: remotePath, fs_id: String(found.fs_id || ""), bytes: size, sha256, reused: true, verified: true}, 200, request, env);
+    // 旧版客户端（已缓存的 APK / 旧页面）仍走整包上传；内部复用同一套 precreate/分片/create。
+    const prepared = await baiduPrecreateUpload(env, request, {name, size, md5, blocks}, fetchImpl);
+    if (prepared.reused) {
+      return json({ok: true, provider: "baidu", key: prepared.path, path: prepared.path, fs_id: String(prepared.item?.fs_id || ""), bytes: size, sha256, reused: true, verified: true}, 200, request, env);
     }
-    const precreateFields = {path: remotePath, size: String(size), isdir: "0",
-      block_list: JSON.stringify(blocks), rtype: "2", autoinit: "1", "content-md5": md5, local_ctime: Math.floor(Date.now() / 1000), local_mtime: Math.floor(Date.now() / 1000)};
-    const precreateUrl = token => `${BAIDU_FILE_API}?${new URLSearchParams({method: "precreate", access_token: token})}`;
-    let precreate;
-    try {
-      precreate = await baiduResponseJson(await baiduFetch(precreateUrl(accessToken), {method: "POST", headers: {"User-Agent": "pan.baidu.com", "Content-Type": "application/x-www-form-urlencoded"}, body: baiduForm(precreateFields)}, fetchImpl), "百度预上传");
-    } catch (error) {
-      // 令牌在长批次中途过期时，上游会回 401/31034；刷新一次再试，避免整批误停。
-      if (!/401|31034|过期|expired/i.test(error.message)) throw error;
-      accessToken = await baiduAccessToken(env, fetchImpl, true);
-      precreate = await baiduResponseJson(await baiduFetch(precreateUrl(accessToken), {method: "POST", headers: {"User-Agent": "pan.baidu.com", "Content-Type": "application/x-www-form-urlencoded"}, body: baiduForm(precreateFields)}, fetchImpl), "百度预上传");
-    }
-    const uploadid = String(precreate.uploadid || "");
-    if (!uploadid) throw problem(502, "百度预上传未返回 uploadid");
     const uploadedMd5 = [...blocks];
-    if (Number(precreate.return_type) !== 2) {
+    if (prepared.returnType !== 2) {
       // 分片彼此独立，串行上传会把 RTT 累加 N 次；并发 4 片能明显缩短大原包时间。
       // 结果按下标写回，顺序不影响最终 block_list。
       let nextPart = 0;
@@ -1745,19 +1839,14 @@ async function baiduRoutes(request, env, url, fetchImpl) {
         while (nextPart < expectedParts) {
           const index = nextPart++;
           const chunk = bytes.subarray(index * BAIDU_BLOCK_SIZE, Math.min(size, (index + 1) * BAIDU_BLOCK_SIZE));
-          const query = new URLSearchParams({method: "upload", access_token: accessToken, type: "tmpfile", path: remotePath, uploadid, partseq: String(index)});
-          const form = new FormData(); form.set("file", new Blob([chunk], {type: "application/octet-stream"}), name);
-          const uploaded = await baiduResponseJson(await baiduFetch(`${BAIDU_UPLOAD_API}?${query}`, {method: "POST", headers: {"User-Agent": "pan.baidu.com"}, body: form}, fetchImpl), `百度分片上传 ${index + 1}/${expectedParts}`);
+          const uploaded = await baiduUploadChunk({accessToken: prepared.accessToken, path: prepared.path, name, uploadid: prepared.uploadid, partseq: index, bytes: chunk, fetchImpl});
           if (uploaded.md5) uploadedMd5[index] = String(uploaded.md5);
         }
       };
       await Promise.all(Array.from({length: Math.min(4, expectedParts)}, uploadNext));
     }
-    const createFields = {path: remotePath, size: String(size), isdir: "0",
-      block_list: JSON.stringify(uploadedMd5), uploadid, rtype: "2", local_ctime: Math.floor(Date.now() / 1000), local_mtime: Math.floor(Date.now() / 1000), mode: "3"};
-    const createQuery = new URLSearchParams({method: "create", access_token: accessToken});
-    const created = await baiduResponseJson(await baiduFetch(`${BAIDU_FILE_API}?${createQuery}`, {method: "POST", headers: {"User-Agent": "pan.baidu.com", "Content-Type": "application/x-www-form-urlencoded"}, body: baiduForm(createFields)}, fetchImpl), "百度创建文件");
-    return json({ok: true, provider: "baidu", key: String(created.path || remotePath), path: String(created.path || remotePath), fs_id: String(created.fs_id || ""), bytes: size, sha256, reused: false, verified: Boolean(created.fs_id)}, 200, request, env);
+    const created = await baiduCreateFile({accessToken: prepared.accessToken, path: prepared.path, size, uploadid: prepared.uploadid, blocks: uploadedMd5, fetchImpl});
+    return json({ok: true, provider: "baidu", key: String(created.path || prepared.path), path: String(created.path || prepared.path), fs_id: String(created.fs_id || ""), bytes: size, sha256, reused: false, verified: Boolean(created.fs_id)}, 200, request, env);
   }
   if (path === "/api/backup/baidu/result" && method === "POST") {
     const denied = baiduWriteRoute(request, env, "百度备份结果写回"); if (denied) return denied;
