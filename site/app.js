@@ -1799,9 +1799,12 @@ async function backupOriginalToBaidu(record,codec,inMemoryBytes){
   const baseName=(String(record.source_name||redDownloadLabel(record)).replace(/\.red$/i,'').replace(/[\\/:*?"<>|]/g,'_').slice(0,180)||'theme');
   let fileName=baseName+'.red';
   const size=Number(record.original_size)||inMemoryBytes?.length||0;
+  // 入库时算好的整包 SHA256 就是「内容指纹」：查重和上传都带上它，Worker 才能
+  // 按内容比对，而不是只看文件名+大小（同名重新导出的主题不会再被误判成已备份）。
+  const knownSha=String(record.original_sha256||'').toLowerCase();
   let checked=null;
   try{
-    const response=await transferFetch(apiUrl('/api/backup/baidu/check'),{method:'POST',headers:requestHeaders({'Content-Type':'application/json'}),body:JSON.stringify({name:fileName,size,md5,folder:baiduBackupFolder()})},30000);
+    const response=await transferFetch(apiUrl('/api/backup/baidu/check'),{method:'POST',headers:requestHeaders({'Content-Type':'application/json'}),body:JSON.stringify({name:fileName,size,md5,sha256:knownSha,folder:baiduBackupFolder()})},30000);
     const data=await response.json().catch(()=>({}));
     if(!response.ok||!data.ok)throw new Error(data.error||`百度目录查询失败（HTTP ${response.status}）`);
     checked=data;
@@ -1811,8 +1814,9 @@ async function backupOriginalToBaidu(record,codec,inMemoryBytes){
     if(!inMemoryBytes?.length&&!record.original_url)throw error;
   }
   // 注意：百度 list 返回的 md5 是它自己的秒传码（可能含非 hex 字符），不等于标准文件 MD5，
-  // 不能拿来和我们的 md5 比对，否则永远判「内容不同」→ 已有文件被重复上传并改名。
-  // 同名 + 同大小即视为可复用；Worker 侧 create 用 rtype=2，真有不同内容也不会覆盖。
+  // 不能拿来和我们的 md5 比对。内容依据用我们入库时算的整包 SHA256：同名 + 同大小 +
+  // 同 sha256 才算「已备份」；同名同大小但 sha 不同就是重新导出的另一份内容，
+  // 下面会换带 MD5 短码的名字，绝不覆盖网盘里已有的原包（Worker 侧 create 也是 rtype=2）。
   if(checked?.exists&&checked?.matches){
     const existing={ok:true,provider:'baidu',key:checked.path,fileId:String(checked.item?.fs_id||''),bytes:Number(checked.item?.size)||size,sha256:record.original_sha256||'',reused:true,verified:true};
     await persistPan123BackupResult(record,md5,existing);return existing;
@@ -1845,7 +1849,7 @@ async function backupOriginalToBaidu(record,codec,inMemoryBytes){
   // （界面只能显示「百度上传失败（HTTP 503）」）；两段链路串行也慢得多。
   // 拆成 4MB 分片后每片是独立请求，浏览器与 Worker 同时多路并行；5 路是实测
   // 在手机上既能吃满上行、又不会把内存和连接占满的档位。
-  const began=await baiduBackupRequest('/api/backup/baidu/begin',{method:'POST',headers:requestHeaders({'Content-Type':'application/json'}),body:JSON.stringify({name:fileName,size:bytes.length,md5,blocks,folder:baiduBackupFolder()})},60000,{attempts:2});
+  const began=await baiduBackupRequest('/api/backup/baidu/begin',{method:'POST',headers:requestHeaders({'Content-Type':'application/json'}),body:JSON.stringify({name:fileName,size:bytes.length,md5,sha256:knownSha,blocks,folder:baiduBackupFolder()})},60000,{attempts:2});
   if(began.reused){
     const existing={ok:true,provider:'baidu',key:began.key,fileId:String(began.fs_id||''),bytes:Number(began.bytes)||bytes.length,sha256,reused:true,verified:true};
     await persistPan123BackupResult(record,md5,existing);return existing;

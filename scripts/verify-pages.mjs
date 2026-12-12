@@ -135,9 +135,15 @@ for (const piece of ["async function baiduPrecreateUpload", "async function baid
 // 目录核对，而不是把已成功的上传判失败。
 for (const piece of ['const BAIDU_INDEX_KEY = "system/baidu-index-v1.json"', "async function baiduIndexRefresh(",
   "async function saveBaiduIndex(", "async function baiduFindFileFresh(", "async function baiduCreateFileIdempotent(",
-  "async function baiduRememberFile(", "const BAIDU_INDEX_TRUST_MS", "{onlyIf: memo.etag ? {etagMatches: memo.etag}"]) {
-  if (!workerApi.includes(piece)) errors.push(`pages/worker-api.js 缺少百度目录清单持久化/幂等创建：${piece}`);
+  "async function baiduRememberFile(", "const BAIDU_INDEX_TRUST_MS", "{onlyIf: memo.etag ? {etagMatches: memo.etag}",
+  // 查重必须按内容比对：同名同大小但 sha 不同＝另一份内容，不能判「已备份」。
+  "async function baiduFileExists(", "const shaOk =", "found.sha && found.sha !== wanted",
+  "sha: /^[a-f0-9]{64}$/.test(sha) ? sha : \"\""]) {
+  if (!workerApi.includes(piece)) errors.push(`pages/worker-api.js 缺少百度目录清单持久化/按内容查重：${piece}`);
 }
+// 不能再退回「只看名字+大小」：那样同名重新导出的主题会被误判成已备份，网盘里留着旧内容。
+if (/matches: Boolean\(found && \(!expected \|\| Number\(found.size\) === expected\)\)/.test(workerApi))
+  errors.push("pages/worker-api.js 的 check 又退回只看名字+大小，同名同大小但内容不同会被误判已备份");
 // 清单不能退回「每条主题都翻目录」：查重必须只读 R2 清单，命中时零百度请求。
 {
   const start = workerApi.indexOf("async function baiduFindFile("), end = workerApi.indexOf("async function baiduFindFileFresh(", start);

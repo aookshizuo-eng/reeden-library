@@ -1583,12 +1583,18 @@ async function baiduPageItems(data) { return Array.isArray(data.list) ? data.lis
 // 命中直接复用（零百度请求），没有就 precreate 上传；上传成功再把新文件追加进去。
 const BAIDU_INDEX_KEY = "system/baidu-index-v1.json";
 const BAIDU_INDEX_SCHEMA = 1;
-// 清单多久重新翻一次。翻页的代价只按这个周期付一次，不是每条主题付一次。
-const BAIDU_INDEX_FRESH_MS = 6 * 60 * 60 * 1000;
-// 条目超过这么久没被真实目录确认过，就不再凭它判「已存在」：宁可让 precreate 去问
-// 百度（同名同内容会秒传、零字节），也不能因为网盘里那份已经被删了而误报备份成功。
-const BAIDU_INDEX_TRUST_MS = 7 * 24 * 60 * 60 * 1000;
-// 单目录条目上限与整份清单体积上限：2400 个原包约 150 KB，离上限还很远；
+// 清单里每条都记 size + 上传时算好的 sha256，比对的是内容而不是名字：
+// 同名同大小但内容不同（重新导出的同名主题）不会被误判成「已备份」。
+// 百度 list 只回它自己的「秒传码」（md5 字段，可能含非 hex 字符，不等于文件 MD5），
+// 拿不到标准 SHA-256；所以内容依据用我们自己入库时算的那一份。
+// 清单不需要过期：这些文件都是本应用自己传上去的，不会自己消失。只有两种情况重翻：
+// 这个目录还没有清单（第一次）、以及每天最多核对一次（应对在百度 App 里手动删过
+// 这类意外），一次 3 页，一天一次可以忽略。
+const BAIDU_INDEX_FRESH_MS = 24 * 60 * 60 * 1000;
+// 万一百度目录接口连续几天都翻不了，清单会一直停在旧状态；条目超过这么久没被真实
+// 目录确认过，就不再凭它判「已存在」，交给 precreate 去问百度。
+const BAIDU_INDEX_TRUST_MS = 3 * 24 * 60 * 60 * 1000;
+// 单目录条目上限与整份清单体积上限：2400 个原包约 190 KB，离上限还很远；
 // 真超了只丢最旧的条目，后果是最多发一次 precreate，不会误判。
 const BAIDU_INDEX_MAX_FILES = 20000;
 const BAIDU_INDEX_MAX_BYTES = 1200 * 1024;
@@ -1608,7 +1614,8 @@ function parseBaiduIndex(text) {
     for (const [name, item] of Object.entries(entry.files)) {
       const size = Number(item?.size);
       if (!name || !Number.isFinite(size)) continue;
-      files[name] = {size, fs_id: String(item.fs_id || ""), at: Number(item.at) || 0};
+      files[name] = {size, fs_id: String(item.fs_id || ""), at: Number(item.at) || 0,
+        sha: /^[a-f0-9]{64}$/.test(String(item.sha || "")) ? String(item.sha) : ""};
     }
     data.dirs[dir] = {refreshed_at: Number(entry.refreshed_at) || 0, truncated: Boolean(entry.truncated), files};
   }
@@ -1699,15 +1706,24 @@ async function baiduIndexRefresh(env, dir, accessToken, fetchImpl, {onItem} = {}
     const entry = next.dirs[dir] || {refreshed_at: 0, truncated: false, files: {}};
     const keep = {};
     for (const [name, item] of Object.entries(entry.files || {})) if (Number(item.at) > startedAt) keep[name] = item;
+    // 百度目录不带 SHA-256，但旧清单里记着：同名同大小就沿用它，
+    // 别把「按内容比对」的依据翻一次目录就丢了。
+    for (const [name, item] of Object.entries(listed)) {
+      const previous = entry.files?.[name];
+      if (previous?.sha && Number(previous.size) === Number(item.size)) item.sha = previous.sha;
+    }
     next.dirs[dir] = {refreshed_at: startedAt, truncated, files: {...keep, ...listed}};
     return true;
   });
   return saved?.dirs?.[dir] || {refreshed_at: startedAt, truncated, files: listed};
 }
 // 上传/创建成功后把自己写进清单，紧接着的重复查询不必再回头问百度。
+// sha256 就是这次上传内容的校验值：以后同名同大小还要再看一眼 sha 才敢复用。
 async function baiduRememberFile(env, dir, name, item) {
   if (!dir || !name) return;
-  const at = Date.now(), entry = {size: Number(item?.size) || 0, fs_id: String(item?.fs_id || ""), at};
+  const at = Date.now(), sha = String(item?.sha256 || "").toLowerCase();
+  const entry = {size: Number(item?.size) || 0, fs_id: String(item?.fs_id || ""), at,
+    sha: /^[a-f0-9]{64}$/.test(sha) ? sha : ""};
   await saveBaiduIndex(env, next => {
     const current = next.dirs[dir] || {refreshed_at: 0, truncated: false, files: {}};
     next.dirs[dir] = {...current, files: {...current.files, [name]: entry}};
@@ -1715,11 +1731,29 @@ async function baiduRememberFile(env, dir, name, item) {
   });
 }
 function baiduIndexEntry(dir, name, found) {
-  return found ? {path: `${dir}/${name}`, server_filename: name, isdir: 0, size: found.size, fs_id: found.fs_id} : null;
+  return found ? {path: `${dir}/${name}`, server_filename: name, isdir: 0, size: found.size, fs_id: found.fs_id, sha256: found.sha || ""} : null;
 }
-// 查重：只比对 R2 里那份清单。清单过期（或这台 isolate 第一次来）才翻一次目录，
-// 而且只翻一次——之后不论多少条主题都直接用这份记录。
-async function baiduFindFile(env, dir, name, accessToken, fetchImpl) {
+// 查重：只比对 R2 里那份清单。清单缺失或超过一天才翻一次目录，之后不论多少条主题
+// 都直接用这份记录。判定依据是「同名 + 同大小 + 同 sha256」；清单里没记 sha 的
+// 旧条目退回按大小比（与改造前一致）。
+async function baiduFindFile(env, dir, name, accessToken, fetchImpl, {size = 0, sha256 = ""} = {}) {
+  const memo = await loadBaiduIndex(env);
+  let entry = memo.data.dirs[dir];
+  if (!entry || Date.now() - Number(entry.refreshed_at || 0) > BAIDU_INDEX_FRESH_MS) {
+    try { entry = await baiduIndexRefresh(env, dir, accessToken, fetchImpl); }
+    catch (error) { if (!entry) throw error; }
+  }
+  const found = entry?.files?.[name];
+  if (!found) return null;
+  if (size && Number(found.size) !== Number(size)) return null;
+  // 同名同大小但 sha 对不上：内容不是这一份，不能当成「已备份」。
+  const wanted = String(sha256 || "").toLowerCase();
+  if (/^[a-f0-9]{64}$/.test(wanted) && found.sha && found.sha !== wanted) return null;
+  if (Date.now() - Number(found.at || 0) > BAIDU_INDEX_TRUST_MS) return null;
+  return baiduIndexEntry(dir, name, found);
+}
+// 不管大小、也不管内容：只回答「这个名字在网盘里占着没有」，用来判断要不要改名。
+async function baiduFileExists(env, dir, name, accessToken, fetchImpl) {
   const memo = await loadBaiduIndex(env);
   let entry = memo.data.dirs[dir];
   if (!entry || Date.now() - Number(entry.refreshed_at || 0) > BAIDU_INDEX_FRESH_MS) {
@@ -1771,14 +1805,25 @@ function baiduWriteRoute(request, env, label) {
 // 直接返回一条没有正文的 503，前端只能显示「百度上传失败（HTTP 503）」；而且浏览器 →
 // Cloudflare → 百度两段串行，速度被最长的一段拖住。拆成 4MB 分片后每段都是独立请求，
 // 双段同时 4 路并行，既不会撑爆内存，也快得多。
-async function baiduPrecreateUpload(env, request, {name, size, md5, blocks, folder}, fetchImpl) {
+async function baiduPrecreateUpload(env, request, {name, size, md5, sha256, blocks, folder}, fetchImpl) {
   let accessToken = await baiduAccessToken(env, fetchImpl);
   const dir = await baiduRemoteDir(env, request, accessToken, fetchImpl, folder), path = `${dir}/${name}`;
   await baiduEnsureDir(dir, accessToken, fetchImpl);
-  // 查重只看 R2 清单：命中说明同名同大小已存在，直接复用，一个百度请求都不发。
-  const found = await baiduFindFile(env, dir, name, accessToken, fetchImpl);
-  if (found && Number(found.size) === size) return {reused: true, accessToken, dir, path, item: found};
-  const fields = {path, size: String(size), isdir: "0", block_list: JSON.stringify(blocks), rtype: "2",
+  const digest = String(sha256 || "").toLowerCase();
+  // 比对内容而不是名字：同名 + 同大小 + 同 sha256 才算「已经备份过」。
+  // 命中时一个百度请求都不发。
+  const found = await baiduFindFile(env, dir, name, accessToken, fetchImpl, {size, sha256: digest});
+  if (found && Number(found.size) === size) return {reused: true, accessToken, dir, path: found.path, item: found};
+  // 同名但内容不同（重新导出的同名主题）：绝不覆盖网盘里已有的原包，
+  // 换成带 MD5 短码的名字；这个新名字若也已是同一份内容，同样直接复用。
+  let target = name;
+  if (await baiduFileExists(env, dir, name, accessToken, fetchImpl)) target = `${name.replace(/\.red$/i, "")}-${md5.slice(0, 8)}.red`;
+  const targetPath = `${dir}/${target}`;
+  if (target !== name) {
+    const alt = await baiduFindFile(env, dir, target, accessToken, fetchImpl, {size, sha256: digest});
+    if (alt && Number(alt.size) === size) return {reused: true, accessToken, dir, path: alt.path, item: alt};
+  }
+  const fields = {path: targetPath, size: String(size), isdir: "0", block_list: JSON.stringify(blocks), rtype: "2",
     autoinit: "1", "content-md5": md5, local_ctime: Math.floor(Date.now() / 1000), local_mtime: Math.floor(Date.now() / 1000)};
   const precreateUrl = token => `${BAIDU_FILE_API}?${new URLSearchParams({method: "precreate", access_token: token})}`;
   const post = token => baiduFetch(precreateUrl(token), {method: "POST", headers: {"User-Agent": "pan.baidu.com", "Content-Type": "application/x-www-form-urlencoded"}, body: baiduForm(fields)}, fetchImpl)
@@ -1794,7 +1839,7 @@ async function baiduPrecreateUpload(env, request, {name, size, md5, blocks, fold
   }
   const uploadid = String(precreate.uploadid || "");
   if (!uploadid) throw problem(502, "百度预上传未返回 uploadid");
-  return {reused: false, accessToken, dir, path, uploadid, returnType: Number(precreate.return_type) || 0};
+  return {reused: false, accessToken, dir, path: targetPath, uploadid, returnType: Number(precreate.return_type) || 0};
 }
 async function baiduUploadChunk({accessToken, path, name, uploadid, partseq, bytes, fetchImpl}) {
   const query = new URLSearchParams({method: "upload", access_token: accessToken, type: "tmpfile", path, uploadid, partseq: String(partseq)});
@@ -1833,18 +1878,23 @@ async function baiduCreateFile({accessToken, path, size, uploadid, blocks, fetch
 // create 是幂等的（同一 uploadid + rtype=2 不会覆盖同名文件），但「重发一次」可能
 // 收到「文件已存在」：那说明上一次其实建成了、只是响应丢了。这时查一次目录，
 // 大小对得上就当成功，别让用户因为一条丢掉的响应重传几十 MB。
-async function baiduCreateFileIdempotent(env, {accessToken, path, size, uploadid, blocks, fetchImpl}) {
+async function baiduCreateFileIdempotent(env, {accessToken, path, size, sha256, uploadid, blocks, fetchImpl}) {
   const dir = path.slice(0, path.lastIndexOf("/")) || "/apps";
   const name = path.split("/").pop() || "";
   try {
     const created = await baiduCreateFile({accessToken, path, size, uploadid, blocks, fetchImpl});
-    // 新文件立刻进 R2 清单：同批后续的查重和下一台设备都不用再翻目录。
-    await baiduRememberFile(env, dir, name, {size, fs_id: String(created?.fs_id || "")});
+    // 新文件立刻进 R2 清单（含内容 SHA256）：同批后续的查重和下一台设备都不用再翻目录。
+    await baiduRememberFile(env, dir, name, {size, sha256, fs_id: String(created?.fs_id || "")});
     return created;
   } catch (error) {
     if (!/已存在|31061|31062|31358|conflict/i.test(error?.message || "")) throw error;
     const found = await baiduFindFileFresh(env, dir, name, accessToken, fetchImpl);
-    if (found && Number(found.size) === Number(size)) return {path: String(found.path || path), fs_id: String(found.fs_id || ""), recovered: true};
+    if (found && Number(found.size) === Number(size)) {
+      // 救回来的这份就是本次上传的内容（同 uploadid、同 rtype=2 才可能撞「已存在」），
+      // 顺手把 sha 记进清单，下次查重不用再问百度。
+      await baiduRememberFile(env, dir, name, {size, sha256, fs_id: String(found.fs_id || "")});
+      return {path: String(found.path || path), fs_id: String(found.fs_id || ""), recovered: true};
+    }
     throw error;
   }
 }
@@ -1917,11 +1967,15 @@ async function baiduRoutes(request, env, url, fetchImpl) {
     const accessToken = await baiduAccessToken(env, fetchImpl);
     const dir = await baiduRemoteDir(env, request, accessToken, fetchImpl, String(payload?.folder || ""));
     await baiduEnsureDir(dir, accessToken, fetchImpl);
-    const found = await baiduFindFile(env, dir, name, accessToken, fetchImpl);
-    const expected = Number(payload?.size) || 0;
+    const found = await baiduFileExists(env, dir, name, accessToken, fetchImpl);
+    const expected = Number(payload?.size) || 0, expectedSha = String(payload?.sha256 || "").toLowerCase();
+    // 同名同大小但内容不同（重新导出的同名主题）不能算「已备份」，前端会改名再传；
+    // 旧条目没记 sha 时只能按大小判，与改造前一致。
+    const sizeOk = Boolean(found && (!expected || Number(found.size) === expected));
+    const shaOk = Boolean(!expectedSha || !found?.sha256 || found.sha256 === expectedSha);
     return json({ok: true, path: `${dir}/${name}`, exists: Boolean(found),
-      matches: Boolean(found && (!expected || Number(found.size) === expected)),
-      item: found ? {path: found.path, fs_id: String(found.fs_id || ""), size: Number(found.size) || 0, md5: String(found.md5 || "")} : null}, 200, request, env);
+      matches: Boolean(sizeOk && shaOk),
+      item: found ? {path: found.path, fs_id: String(found.fs_id || ""), size: Number(found.size) || 0, md5: String(found.md5 || ""), sha256: found.sha256 || ""} : null}, 200, request, env);
   }
   if (path === "/api/backup/baidu/begin" && method === "POST") {
     const denied = baiduWriteRoute(request, env, "百度原包备份"); if (denied) return denied;
@@ -1935,7 +1989,9 @@ async function baiduRoutes(request, env, url, fetchImpl) {
     const parts = Math.max(1, Math.ceil(size / BAIDU_BLOCK_SIZE));
     if (!size || blocks.length !== parts || !blocks.every(item => /^[a-f0-9]{32}$/.test(item))) return json({error: `分片校验值数量应为 ${parts}`}, 400, request, env);
     const folder = String(payload?.folder || "").trim();
-    const prepared = await baiduPrecreateUpload(env, request, {name, size, md5, blocks, folder}, fetchImpl);
+    // sha256 可选（老客户端不发）：有它就按内容比对，没有就退回按名字+大小比。
+    const sha256 = String(payload?.sha256 || "").toLowerCase();
+    const prepared = await baiduPrecreateUpload(env, request, {name, size, md5, sha256, blocks, folder}, fetchImpl);
     if (prepared.reused) return json({ok: true, provider: "baidu", reused: true, key: prepared.path, path: prepared.path,
       fs_id: String(prepared.item?.fs_id || ""), bytes: size, md5, uploadid: "", parts: 0, return_type: 0}, 200, request, env);
     return json({ok: true, provider: "baidu", reused: false, key: prepared.path, path: prepared.path, bytes: size, md5,
@@ -1966,7 +2022,7 @@ async function baiduRoutes(request, env, url, fetchImpl) {
     if (!size || !uploadid || !remotePath.startsWith("/apps/")) return json({error: "上传会话参数无效"}, 400, request, env);
     if (blocks.length !== Math.max(1, Math.ceil(size / BAIDU_BLOCK_SIZE)) || !blocks.every(item => /^[a-f0-9]{32}$/.test(item))) return json({error: "分片校验值数量不匹配"}, 400, request, env);
     const accessToken = await baiduAccessToken(env, fetchImpl);
-    const created = await baiduCreateFileIdempotent(env, {accessToken, path: remotePath, size, uploadid, blocks, fetchImpl});
+    const created = await baiduCreateFileIdempotent(env, {accessToken, path: remotePath, size, sha256, uploadid, blocks, fetchImpl});
     return json({ok: true, provider: "baidu", key: String(created.path || remotePath), path: String(created.path || remotePath),
       fs_id: String(created.fs_id || ""), bytes: size, sha256, reused: false, verified: Boolean(created.fs_id)}, 200, request, env);
   }
@@ -1987,7 +2043,7 @@ async function baiduRoutes(request, env, url, fetchImpl) {
     const validBlocks = Array.isArray(blocks) && blocks.length === expectedParts && blocks.every(item => /^[a-f0-9]{32}$/.test(String(item)));
     if (!validBlocks) return json({error: `分片校验值数量应为 ${expectedParts}`}, 400, request, env);
     // 旧版客户端（已缓存的 APK / 旧页面）仍走整包上传；内部复用同一套 precreate/分片/create。
-    const prepared = await baiduPrecreateUpload(env, request, {name, size, md5, blocks}, fetchImpl);
+    const prepared = await baiduPrecreateUpload(env, request, {name, size, md5, sha256, blocks}, fetchImpl);
     if (prepared.reused) {
       return json({ok: true, provider: "baidu", key: prepared.path, path: prepared.path, fs_id: String(prepared.item?.fs_id || ""), bytes: size, sha256, reused: true, verified: true}, 200, request, env);
     }
@@ -2006,7 +2062,7 @@ async function baiduRoutes(request, env, url, fetchImpl) {
       };
       await Promise.all(Array.from({length: Math.min(4, expectedParts)}, uploadNext));
     }
-    const created = await baiduCreateFileIdempotent(env, {accessToken: prepared.accessToken, path: prepared.path, size, uploadid: prepared.uploadid, blocks: uploadedMd5, fetchImpl});
+    const created = await baiduCreateFileIdempotent(env, {accessToken: prepared.accessToken, path: prepared.path, size, sha256, uploadid: prepared.uploadid, blocks: uploadedMd5, fetchImpl});
     return json({ok: true, provider: "baidu", key: String(created.path || prepared.path), path: String(created.path || prepared.path), fs_id: String(created.fs_id || ""), bytes: size, sha256, reused: false, verified: Boolean(created.fs_id)}, 200, request, env);
   }
   if (path === "/api/backup/baidu/result" && method === "POST") {
