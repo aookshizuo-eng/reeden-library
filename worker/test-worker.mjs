@@ -77,6 +77,37 @@ assert.equal(await env.ASSETS.head("compressed/待核对-压缩.red"), null);
 const bigAgain = await handle(new Request(`https://worker.example${bigPath}`, {method: "PUT",
   headers: headers({"Content-Type": "application/octet-stream", "X-Content-SHA256": bigSha, "Content-Length": String(bigPack.length)}), body: bigPack}), env);
 assert.equal((await bigAgain.json()).filename, "大包-压缩.red");
+// 条件写入失败（另一台设备刚好写了同名对象）时，请求体不能再被读完：
+// 以前用 body.tee() 分流，摘要分支会把数据抢着读光，未被消费的那一半整份积在
+// 内存里；改成逐块搬运后，R2 不消费我们就不读，内存恒定只有当前一块。
+let abortRead = 0;
+const abortPath = `/api/objects/compressed/${encodeURIComponent("竞态-压缩.red")}`;
+const abortBody = new ReadableStream({
+  pull(controller) {
+    if (abortRead >= bigPack.length) return controller.close();
+    const chunk = bigPack.subarray(abortRead, Math.min(bigPack.length, abortRead + 65536));
+    abortRead += chunk.byteLength;
+    controller.enqueue(chunk);
+  },
+});
+const rawPutRace = env.ASSETS.put.bind(env.ASSETS);
+let injected = false;
+env.ASSETS.put = async (key, data, options) => {
+  if (!injected && data instanceof ReadableStream) {
+    // 模拟「读到一半时另一台设备抢先写入了同名但不同内容的对象」。
+    injected = true;
+    env.ASSETS.items.set(key, {key, bytes: new Uint8Array([1, 2, 3]), size: 3, etag: "other",
+      uploaded: new Date(), httpMetadata: {}, customMetadata: {sha256: "c".repeat(64)},
+      body: new Response(new Uint8Array([1, 2, 3])).body, text: async () => ""});
+  }
+  return rawPutRace(key, data, options);
+};
+const race = await handle(new Request(`https://worker.example${abortPath}`, {method: "PUT", duplex: "half",
+  headers: headers({"Content-Type": "application/octet-stream", "X-Content-SHA256": bigSha, "Content-Length": String(bigPack.length)}),
+  body: abortBody}), env);
+assert.equal(race.status, 409, `同名冲突应回 409 让客户端换名重试：${await race.clone().text()}`);
+assert.ok(abortRead <= 128 * 1024, `冲突时不得把整份请求体读进内存，实际读了 ${abortRead} 字节（总 ${bigPack.length}）`);
+env.ASSETS.put = rawPutRace;
 const put = await handle(new Request(`https://worker.example/api/objects/assets/${svgSha}.svg`, {method: "PUT", headers: headers({"Content-Type": "image/svg+xml"}), body: svg}), env);
 assert.equal(put.status, 201);
 const read = await handle(new Request(`https://worker.example/api/objects/assets/${svgSha}.svg`, {headers: {Origin: origin}}), env);
