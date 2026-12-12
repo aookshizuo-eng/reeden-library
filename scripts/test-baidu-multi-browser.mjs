@@ -41,12 +41,20 @@ await context.addInitScript(() => {
   localStorage.setItem('reeden-backup-123-enabled', 'on');
 });
 const p = await context.newPage(); p.on('pageerror', e => errors.push(e.message));
-const uploads = [], checks = [];
+const uploads = [], checks = [], begins = [], recordWrites = [];
+// 流水线验收：记录「原包开始上传」和「主题记录写入 R2」的先后。旧实现是整批记录
+// 全部写完才发第一个 begin；流水线要求首条主题一入库就开传，两者必须交错。
+await p.route('**/api/objects/records/**', async route => {
+  await new Promise(resolve => setTimeout(resolve, 120));
+  recordWrites.push(Date.now());
+  await route.continue();
+});
 await p.route('**/api/backup/baidu/status', route => route.fulfill({status: 200, contentType: 'application/json', body: '{"ok":true,"connected":true,"name":"会员账号","expires_at":4102444800000}'}));
 await p.route('**/api/backup/baidu/check', route => { checks.push(1); return route.fulfill({status: 200, contentType: 'application/json', body: '{"ok":true,"exists":false,"matches":false}'}); });
 // 分片双段直传：begin 决定 uploadid 与片数，part 逐片上传，finish 建文件。
 await p.route('**/api/backup/baidu/begin', route => {
   const body = JSON.parse(route.request().postData() || '{}'), name = String(body.name || '');
+  begins.push(Date.now());
   uploads.push(name);
   assert.equal(body.md5?.length, 32, 'begin 必须带原包 MD5');
   const parts = Math.max(1, Math.ceil(Number(body.size) / (4 * 1024 * 1024)));
@@ -95,8 +103,13 @@ try {
     assert.equal(row.err, '', `主题「${row.name}」残留备份错误`);
   }
   assert.equal(uploads.length, names.length, `应有 ${names.length} 个原包上传，实际 ${uploads.length}`);
+  // 流水线：第一个原包必须在最后一条主题记录写进 R2 之前就开始上传。
+  assert.equal(recordWrites.length >= names.length, true, `每个主题都应写入一条记录，实际 ${recordWrites.length}`);
+  assert.equal(begins.length, names.length, `应有 ${names.length} 次 begin，实际 ${begins.length}`);
+  assert.ok(Math.min(...begins) < Math.max(...recordWrites),
+    `原包备份没有和 R2 入库并行：首个原包开始上传 ${Math.min(...begins)}，最后一条记录写入 ${Math.max(...recordWrites)}`);
   assert.deepEqual(errors, [], '页面不应有运行时错误');
-  console.log(`PASS: ${names.length} 个主题一次性导入，原包全部走百度并写回 original_baidu，无遗漏、无错误。`);
+  console.log(`PASS: ${names.length} 个主题一次性导入，原包边入库边上传百度（最早 begin 早于最后一条 R2 记录），全部写回 original_baidu，无遗漏、无错误。`);
 } finally {
   await browser.close(); server.close();
 }

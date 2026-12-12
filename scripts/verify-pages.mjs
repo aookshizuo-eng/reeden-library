@@ -63,6 +63,7 @@ for (const marker of ["function primeBaiduAuthorize", "function syncBaiduAuthori
     "async function privateSha256Hex(", "configs.push({path, mapped: true, sha256: item.sha256, length: item.bytes.length})",
     "async function baiduBackupRequest(", "/api/backup/baidu/begin", "/api/backup/baidu/part", "/api/backup/baidu/finish",
     "上传原包到百度网盘（${finished}/${parts} 片）",
+    "function createBackupPipeline(", "async function backupOneOriginal(", "backupPipeline?.push(record)",
     "categories: withBatchCategories(", "tags: withBatchCategories([])", "{ value: \"titleStyle\", label: \"标题样式\"",
     "function setFontPreviewState", "function failFontPreview", "function retryFontPreview", "data-font-retry", "font-specimen-note"]) {
   if (!app.includes(marker)) errors.push(`前端缺少关键回归标记：${marker}`);
@@ -76,6 +77,10 @@ if (app.includes("AbortSignal.any([outer,timer])")) errors.push("transferFetch �
 // 原包必须分片双段直传：整包 POST 会让 Worker 同时持有整包与分片副本，40MB+ 撞
 // 内存上限后平台回没有正文的 503（界面只显示「百度上传失败（HTTP 503）」）。
 if (app.includes("apiUrl('/api/backup/baidu/upload')")) errors.push("客户端仍在整包 POST 上传原包，大文件会 503 且上传明显更慢");
+// 原包备份必须和 R2 入库流水线并行（一条主题入库就开传），但同一批绝不能再走
+// 一遍统一备份——那会把每个原包重复上传两次，用户看到的「传完了又传」就是它。
+if (!app.includes("function createBackupPipeline(")) errors.push("前端缺少原包备份流水线：原包仍要等整批 R2 上传完才开始传");
+if (!app.includes("if(!backupPipeline&&backups.length&&!transferController?.signal.aborted)await runPan123Backups(backups);")) errors.push("流水线已备份的原包仍会走统一备份阶段，同一批会被重复上传两次");
 for (const id of ["fontList", "fontCount", "fontEmpty", "themeAuthorFilter", "downloadSelectedTheme", "downloadSelectedFont", "downloadSelectedAsset", "queueForLater", "resumeStagedJobs", "pan123BackupToken", "verifyPan123Backup", "listPan123Backup", "verifyPan123Write", "pan123BackupList", "autoResumeQueue", "compressionPresetGroup", "compressionCustomFields", "compressionQuality", "compressionMaxEdge", "compressionQualityDown", "compressionQualityUp", "compressionQualityValue", "compressionGifColors", "compressionReader", "compressionIconLossless", "transferProgress", "transferProgressTitle", "transferProgressCount", "transferProgressBar", "transferProgressStage", "transferProgressCurrent", "cleanupDialog", "cleanupList", "cleanupConfirm", "cleanupCancel", "cleanupSelectAll", "cleanupSummary", "localCleanupEnabled", "localCleanupHint", "closeCleanupDialog", "themeDensity", "themeSearchInput", "themeAuthorFilter", "themeDialog", "themeDialogBody", "closeThemeDialog", "pan123WebLogin", "pan123WebLoginHint", "pan123QuickLogin", "pan123QuickLoginButton", "pan123PasteToken", "mobileMore", "moreRuntimeMode", "moreJobCount", "themeCategoryFilter", "pendingList", "bulkCategoryTheme", "bulkCategoryDialog", "bulkCategoryPicks", "bulkCategoryInput", "bulkCategoryApply", "bulkCategoryAdd", "closeBulkCategory", "bulkCategoryCancel", "bulkAuthorTheme", "bulkBackup123Theme", "baiduAuthCode", "baiduConnect", "baiduBackupStatus", "baiduAuthCode", "baiduConnect", "baiduBackupStatus", "rebackupInput", "bulkReselectTheme", "bulkAuthorDialog", "bulkAuthorSub", "bulkAuthorInput", "bulkAuthorApply", "bulkAuthorCancel", "closeBulkAuthor"]) {
   if (!html.includes(`id=\"${id}\"`)&&!ui.includes(`id=\"${id}\"`)&&!sharedIds.has(id)) errors.push(`页面结构回归检查失败：缺少 #${id}`);
 }

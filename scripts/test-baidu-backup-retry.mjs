@@ -40,13 +40,22 @@ await context.addInitScript(() => {
   localStorage.setItem('reeden-backup-123-enabled', 'on');
 });
 const p = await context.newPage(); p.on('pageerror', e => errors.push(e.message));
-let uploads = 0;
+// 原包走 begin/part/finish 分片直传：首次 begin 用 4xx 直接失败（5xx 会自动重试，
+// 那样计数就说不清「到底重传了几次」），重试时再正常受理。
+let begins = 0;
 await p.route('**/api/backup/baidu/status', async route => route.fulfill({status: 200, contentType: 'application/json', body: '{"ok":true,"connected":true,"name":"会员账号","expires_at":4102444800000}'}));
 await p.route('**/api/backup/baidu/check', async route => route.fulfill({status: 200, contentType: 'application/json', body: '{"ok":true,"exists":false,"matches":false}'}));
-await p.route('**/api/backup/baidu/upload', async route => {
-  uploads++;
-  if (uploads === 1) return route.fulfill({status: 500, contentType: 'application/json', body: '{"ok":false,"error":"模拟首次上传失败"}'});
-  return route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({ok: true, provider: 'baidu', key: '/apps/RedGarden/Red-Garden-Backup/retry.red', bytes: Number(route.request().headers()['x-baidu-size'])})});
+await p.route('**/api/backup/baidu/begin', async route => {
+  begins++;
+  if (begins === 1) return route.fulfill({status: 400, contentType: 'application/json', body: '{"ok":false,"error":"模拟首次上传失败"}'});
+  const body = JSON.parse(route.request().postData() || '{}'), name = String(body.name || 'retry.red');
+  const parts = Math.max(1, Math.ceil(Number(body.size) / (4 * 1024 * 1024)));
+  return route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({ok: true, provider: 'baidu', reused: false, key: '/apps/RedGarden/Red-Garden-Backup/' + name, path: '/apps/RedGarden/Red-Garden-Backup/' + name, uploadid: 'up-retry', parts, bytes: Number(body.size)})});
+});
+await p.route('**/api/backup/baidu/part**', async route => route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({ok: true, partseq: Number(route.request().headers()['x-baidu-partseq']), bytes: Buffer.from(route.request().postDataBuffer() || []).length, md5: 'e'.repeat(32)})}));
+await p.route('**/api/backup/baidu/finish', async route => {
+  const body = JSON.parse(route.request().postData() || '{}');
+  return route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({ok: true, provider: 'baidu', key: '/apps/RedGarden/Red-Garden-Backup/retry.red', path: '/apps/RedGarden/Red-Garden-Backup/retry.red', fs_id: 'fs-retry', bytes: Number(body.size), verified: true})});
 });
 await p.route('**/api/backup/123/**', async route => route.fulfill({status: 500, contentType: 'application/json', body: '{"ok":false,"error":"123 不应被调用"}'}));
 const stashCount = () => p.evaluate(async () => {
@@ -68,7 +77,7 @@ try {
   await p.waitForSelector('#themeDialogBody [data-retry-123]', {state: 'visible', timeout: 10000});
   await p.locator('#themeDialogBody [data-retry-123]').click();
   await p.waitForFunction(() => (document.querySelector('#themeDialogStatus')?.textContent || '').includes('备份成功'), {}, {timeout: 45000});
-  assert.equal(uploads, 2, '刷新后重试必须真的再上传一次');
+  assert.equal(begins, 2, '刷新后重试必须真的再上传一次');
   assert.equal(await stashCount(), 0, '备份成功后本机暂存必须清除');
   const record = await p.evaluate(async () => {
     const data = await (await fetch('/api/themes', {headers: {Authorization: 'Bearer test-token'}})).json();

@@ -1956,6 +1956,60 @@ async function backupOriginalTo123ViaWorker(record,codec) {
     const message=pan123Failure(error,'backup');record.original_123_error=message;updateCachedRecord(record);return {error:message};
   }
 }
+// 单条原包备份：把「暂停 / 单条异常」都收敛成结果对象。一条抛错绝不能打断整批，
+// 否则后面还没备份的原包全部跳过，表现为「传到最后一条莫名失败」。
+async function backupOneOriginal(record,codec,context){
+  transferStage(`备份原包到 ${backupProviderLabel()}`,record.name||record.id);
+  try{return (await backupOriginalTo123(record,codec,backupByteStash.get(record.id),context))||{};}
+  catch(error){
+    if(transferController?.signal.aborted)return {paused:true};
+    return {error:pan123Failure(error,'backup')};
+  }
+}
+// 成功才释放本机字节；失败/暂停/待补记一律保留内存与 IndexedDB 暂存，刷新后仍可直接重试。
+async function settleBackupBytes(record,result){
+  if(!result?.ok)return;
+  backupByteStash.delete(record.id);
+  try{await clearBackupBytes(record.id);}catch{}
+}
+// 原包备份流水线：主题 A 的压缩版一进 R2，A 的原包就立刻开始传网盘，不再等整批
+// B、C、D 的 R2 上传全部结束。R2 链路（压缩 CPU + 对象上传）和网盘链路（分片直传）
+// 各有自己的并发池：压一个传一个，整批耗时从「R2 总和 + 网盘总和」降到两者中较大者，
+// 每条原包备份完成即释放字节，峰值内存也不再等于整批原包之和。
+function createBackupPipeline({codec,context,limit=2}){
+  const queue=[],outcomes=[];
+  let running=0,closed=false,backed=0,failed=0,pending=0,paused=false,flushOnce=null,finishDone=null;
+  const done=new Promise(resolve=>{finishDone=resolve;});
+  const summary=()=>({outcomes,backed,failed,pending,paused});
+  const settle=async record=>{
+    if(transferController?.signal.aborted){
+      paused=true;pending++;outcomes.push({record,paused:true});return;
+    }
+    // 顺带把此前「已上传、状态没写回」的记录补记一次，整批只做一次。
+    if(!flushOnce)flushOnce=(async()=>{try{await flushPan123PendingResults();}catch{}})();
+    await flushOnce;
+    const result=await backupOneOriginal(record,codec,context);
+    await settleBackupBytes(record,result);
+    if(result.ok)backed++;
+    else if(result.paused||result.syncPending){pending++;if(result.paused)paused=true;}
+    else failed++;
+    outcomes.push({record,...result});
+    // 别让用户以为「R2 都传完了怎么还不动」：把原包计数直接写在动作行上。
+    if(!transferController?.signal.aborted)transferStage(`原包备份 ${backed}/${backed+failed+pending} 已完成${failed?`，${failed} 个失败`:''}`,record.name||record.id);
+  };
+  const pump=()=>{
+    while(!paused&&running<limit&&queue.length){
+      const record=queue.shift();running++;
+      settle(record).then(()=>{running--;pump();});
+    }
+    if(closed&&!running&&!queue.length&&finishDone){const finish=finishDone;finishDone=null;finish(summary());}
+  };
+  return {
+    push(record){if(closed||paused)return;queue.push(record);pump();},
+    close(){closed=true;pump();return done;},
+    summary,
+  };
+}
 async function runPan123Backups(records) {
   // 先把此前「123 已上传、状态没写回」的记录补记，避免重复上传和持续误报失败。
   let synced=0;try{synced=await flushPan123PendingResults();}catch{}
@@ -1972,22 +2026,10 @@ async function runPan123Backups(records) {
     const width=Math.min(3,pending.length);
     const outcomes=await mapConcurrent(pending,width,async record=>{
       if(transferController.signal.aborted)return {paused:true};
-      transferStage(`备份原包到 ${providerLabel}`,record.name||record.id);
-      const bytes=backupByteStash.get(record.id);
-      let result;
-      try{
-        result=await backupOriginalTo123(record,codec,bytes,context);
-        if(!result?.paused&&!result?.error&&!result?.syncPending)transferDone(record.name);
-        return result;
-      }catch(error){
-        // 单条异常只记成这一条的失败，绝不能让 Promise.all 整体 reject——
-        // 否则后面还没备份的原包全部跳过，表现为「最后一个总是莫名失败」。
-        if(transferController?.signal.aborted)return {paused:true};
-        return {error:pan123Failure(error,'backup')};
-      }finally{
-        // 成功才释放；失败/暂停/待补记都保留内存与本机暂存字节，刷新后仍可直接重试。
-        if(result?.ok){backupByteStash.delete(record.id);await clearBackupBytes(record.id);}
-      }
+      const result=await backupOneOriginal(record,codec,context);
+      await settleBackupBytes(record,result);
+      if(!result?.paused&&!result?.error&&!result?.syncPending)transferDone(record.name);
+      return result;
     });
     const paused=transferController.signal.aborted;
     let writebackPending=0,failedCount=0;
@@ -4997,10 +5039,12 @@ async function commitSelection() {
   transferController=new AbortController();
   commitBatchBusy = true;
   try {
-    if (themeIds.length) await commitThemes(themeIds);
-    if(transferController?.signal.aborted)return;
     const fonts = chosen.filter(item => item.kind === "font");
     const assets = chosen.filter(item => item.kind === "asset");
+    // 同批还有字体/收藏时不能用流水线：它们会把同一个进度面板重置成自己的任务，
+    // 主题的原包备份就必须按老办法留到 commitSelection 末尾统一做。
+    if (themeIds.length) await commitThemes(themeIds, {pipelineBackup: !fonts.length && !assets.length});
+    if(transferController?.signal.aborted)return;
     if (fonts.length) {
       const options = {deferCleanup: true};
       await importFonts(fonts.map(item => item.file), options);
@@ -6045,7 +6089,7 @@ async function indexExistingFiles(files) {
   } catch (error) { toast(error.message); } finally { setOperation(""); }
 }
 async function commitTheme(stagingId) { return commitThemes([stagingId]); }
-async function commitThemes(ids = [...selections.review]) {
+async function commitThemes(ids = [...selections.review], {pipelineBackup = true} = {}) {
   if (state.operation) { toast("正在处理中，请等当前任务结束后再试"); return; }
   await whenStorageReady();
   if (storageSettingsPending()) { toast("设置有未保存的修改，请先在「设置」保存后再上传"); return; }
@@ -6069,6 +6113,12 @@ async function commitThemes(ids = [...selections.review]) {
       // 本地「已连接」标记可能还没对齐（换设备、刚在别处授权）。开启备份时
       // 先向服务端确认一次，别让整批原包因为一个过期标记就不备份。
       if(!backupOriginals && backupProvider()==='baidu' && $('#backupTo123')?.checked!==false) backupOriginals = await ensureBackupConnection();
+      // 流水线备份：某一条主题一进 R2 就开始传它的原包，不必等整批都入库。
+      // 单条没有可重叠的部分；与字体/收藏同批时它们会重置同一个进度面板，仍走原路。
+      const backupPipeline = backupOriginals && pipelineBackup && selected.length > 1
+        ? createBackupPipeline({codec,context:{listFolder:pan123ListFolderFactory(pan123BackupConfig().token)},limit:2})
+        : null;
+      if(backupPipeline)operationMessage($('#pan123BackupStatus'),`正在边压缩边把原包备份到${backupProviderLabel()}（一条入库就开始传，不等整批）…`);
       let finished = 0;
       const started=performance.now();
       const width=Math.min(3,processingConcurrency(),selected.some(item=>(item.file?.size||0)>32*1024*1024)?((Number(navigator.deviceMemory)||4)>=8?2:1):3);
@@ -6090,6 +6140,8 @@ async function commitThemes(ids = [...selections.review]) {
               backupByteStash.set(existing.id,raw);
               await stashBackupBytes(existing.id,raw);
               transferStage(`补备份原包到${backupProviderLabel()}`,name);
+              // 字节已就位：立刻塞进流水线，别等整批扫完再统一补备份。
+              backupPipeline?.push(existing);
               return {item,record:existing,reused:false,needsBackup:true,redAsset:false};
             }
             await completeLocalFiles([item.file]);transferDone(name);finished++;return {item,record:existing,reused:true,redAsset:Boolean(redAsset)};
@@ -6161,6 +6213,8 @@ async function commitThemes(ids = [...selections.review]) {
           }, codec);
           // 原包不会写 R2：把入库时已在内存的原包字节暂存，紧随其后的网盘备份直接复用。
           if(backupOriginals && raw?.byteLength){ backupByteStash.set(record.id, raw); await stashBackupBytes(record.id, raw); }
+          // 记录已经写进 R2：这条原包可以马上开始传网盘了，不必等别的主题压完。
+          backupPipeline?.push(record);
           // 备份成功前不清除本地恢复副本，避免 123 失败时原包无处可取。
           if(!backupOriginals && item.file)await completeLocalFiles([item.file]);
           transferDone(name);
@@ -6176,27 +6230,42 @@ async function commitThemes(ids = [...selections.review]) {
       const completed = results.filter(result => result.record && !result.redAsset).map(result => result.record);
       const addedAssets = results.filter(result => result.record && result.redAsset).map(result => result.record);
       const failures = results.filter(result => result.error);
-      finishTransferProgress("主题处理完成", failures.length);
+      // 流水线模式下进度条先别收尾：关掉队列，等仍在传的原包结束再把面板置完成，
+      // 否则会出现「条已经 100%、其实原包还在传」的假结束。
+      const backupFlow = backupPipeline ? backupPipeline.close() : null;
+      if(!backupPipeline) finishTransferProgress("主题处理完成", failures.length);
       state.themes = latestRecords([...completed, ...state.themes]);
       if (addedAssets.length) state.assets = latestRecords([...addedAssets, ...state.assets]);
       // Match completed records back to staging items by insertion order/name;
       // failed items remain visible for retry.
       for (const item of selected) if (!failures.some(entry => entry.item === item)) { state.review = state.review.filter(review => review !== item); selections.review.delete(item.staging_id); }
       renderReview(); renderThemes(); renderJobs(); if (addedAssets.length) renderAssets();
+      // R2 已全部入库，剩下的都是网盘那条链路：此时暂停提示才应说「正在暂停备份」。
+      let backupResult=null;
+      if(backupFlow){backupPhaseActive=true;backupResult=await backupFlow;backupPhaseActive=false;}
       const elapsed=((performance.now()-started)/1000).toFixed(1);
       const savedParts=[completed.length?`${completed.length} 个主题已保存到 R2`:"",addedAssets.length?`${addedAssets.length} 个主题部件已收录进收藏库`:""].filter(Boolean).join("，");
-      const message = transferController?.signal.aborted?`已暂停，${completed.length + addedAssets.length} 项已完成，未完成文件保留，可继续上传。`:failures.length ? `${savedParts || "本批未完成"}，${failures.length} 个失败，请查看错误后重试。` : `${savedParts || "本批已处理"}，耗时 ${elapsed} 秒${results.some(result=>result.reused)?"（重复原件已跳过）":""}。`;
+      const backupLabel=backupProviderLabel();
+      const backupNote=backupResult?`${backupResult.backed} 个原包已备份到 ${backupLabel}${backupResult.failed?`，${backupResult.failed} 个原包备份失败、原包字节已保留，点重试即可、不用重新导入`:''}${backupResult.pending?`，${backupResult.pending} 个已上传、备份状态待补记`:''}`:"";
+      const message = transferController?.signal.aborted?`已暂停，${completed.length + addedAssets.length} 项已完成${backupNote?`，${backupNote}`:''}，未完成文件保留，可继续上传。`:failures.length ? `${savedParts || "本批未完成"}${backupNote?`，${backupNote}`:''}，${failures.length} 个失败，请查看错误后重试。` : `${savedParts || "本批已处理"}${backupNote?`，${backupNote}`:''}，耗时 ${elapsed} 秒${results.some(result=>result.reused)?"（重复原件已跳过）":""}。`;
       operationMessage($("#reviewBatchStatus"), message, Boolean(failures.length)); toast(message);
+      if(backupPipeline){
+        // 设置页的备份状态也写一份：这条链路的备份已经落在本批里完成，不再有独立的
+        // 「统一备份」阶段去更新它，否则那里永远停在上一批的旧文案。
+        operationMessage($('#pan123BackupStatus'),`压缩版已入 R2；本次 ${backupResult?.backed||0} 个原包已备份到 ${backupLabel}${backupResult?.failed?`，${backupResult.failed} 个待重试`:''}${backupResult?.pending?`，${backupResult.pending} 个状态待补记`:''}。`,Boolean(backupResult?.failed));
+        finishTransferProgress(message, failures.length + (backupResult?.failed||0));renderThemes();updateBulkControls();
+      }
       const backupEntries=backupOriginals?results.filter(result=>result.record&&!result.redAsset&&!result.reused&&result.item?.file).map(result=>({file:result.item.file,record:result.record})):[];
       const backups=backupEntries.map(entry=>entry.record);
       const readyNow=results.filter(result=>result.record&&!result.redAsset&&result.item?.file&&(!backupOriginals||result.reused)).map(result=>result.item.file);
       if(commitBatchBusy){
-        // 整批还有字体/收藏要处理：备份和恢复副本都等 commitSelection 末尾统一结算。
-        if(backups.length&&!transferController?.signal.aborted)deferredPan123.push(...backups);
+        // 整批还有字体/收藏要处理：恢复副本等 commitSelection 末尾统一结算。
+        // 流水线已经把这批原包备份完了，不能再塞进延后队列重复备份一次。
+        if(!backupPipeline&&backups.length&&!transferController?.signal.aborted)deferredPan123.push(...backups);
         if(backupEntries.length)deferredBackupCleanup.push(...backupEntries);
         deferredCleanup.push(...readyNow);
       }else{
-        if(backups.length&&!transferController?.signal.aborted)await runPan123Backups(backups);
+        if(!backupPipeline&&backups.length&&!transferController?.signal.aborted)await runPan123Backups(backups);
         // 启用 123 时只有备份成功的主题才清恢复副本；失败/暂停保留原包。
         const cleanupFiles=[...readyNow,...backupEntries.filter(entry=>originalBackupKey(entry.record)).map(entry=>entry.file)];
         if(cleanupFiles.length)await completeLocalFiles(cleanupFiles);
