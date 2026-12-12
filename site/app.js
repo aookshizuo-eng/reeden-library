@@ -1781,6 +1781,9 @@ async function pan123DirectBackup(record,codec,config,inMemoryBytes,context){
   const reused={ok:true,provider:'123pan',key:folder?`${folder}/${fileName}`:fileName,fileId:String(stored.FileId),bytes:bytes.length,sha256,reused:true};
   await persistPan123BackupResult(record,md5,reused);return reused;
 }
+// 原包分片的并发档位：手机上 5 路能基本吃满上行，又不至于把连接和内存占满
+// （两条主题同时在传时，浏览器侧最多 10 个 4 MB 分片在飞）。
+const BAIDU_PART_CONCURRENCY=5;
 // 百度上传接口不支持跨域，字节必须经 Worker 中转。为避免 123 那种「本地字节
 // 丢了就误判失败」，这里同样先查百度目录：同路径同大小即幂等补记，不重传。
 async function backupOriginalToBaidu(record,codec,inMemoryBytes){
@@ -1798,7 +1801,7 @@ async function backupOriginalToBaidu(record,codec,inMemoryBytes){
   const size=Number(record.original_size)||inMemoryBytes?.length||0;
   let checked=null;
   try{
-    const response=await transferFetch(apiUrl('/api/backup/baidu/check'),{method:'POST',headers:requestHeaders({'Content-Type':'application/json'}),body:JSON.stringify({name:fileName,size,md5})},30000);
+    const response=await transferFetch(apiUrl('/api/backup/baidu/check'),{method:'POST',headers:requestHeaders({'Content-Type':'application/json'}),body:JSON.stringify({name:fileName,size,md5,folder:baiduBackupFolder()})},30000);
     const data=await response.json().catch(()=>({}));
     if(!response.ok||!data.ok)throw new Error(data.error||`百度目录查询失败（HTTP ${response.status}）`);
     checked=data;
@@ -1829,15 +1832,20 @@ async function backupOriginalToBaidu(record,codec,inMemoryBytes){
   // 直接复用，别对几十 MB 的原包再算一遍。分片 MD5 是上传必需的，仍需计算。
   const sha256=String(record.original_sha256||'').toLowerCase()||await codec.sha256Hex(bytes);
   const chunkSize=4*1024*1024,parts=Math.max(1,Math.ceil(bytes.length/chunkSize));
-  // md5Hex 是同步纯计算（无 Promise），逐片算即可。
+  // md5Hex 是同步纯计算：几十 MB 连续算会把界面卡住几百毫秒（手机上更明显），
+  // 每片之间让出一帧，进度条和暂停按钮才点得动。
   const blocks=[];
-  for(let index=0;index<parts;index++)blocks.push(codec.md5Hex(bytes.subarray(index*chunkSize,Math.min(bytes.length,(index+1)*chunkSize))));
+  for(let index=0;index<parts;index++){
+    blocks.push(codec.md5Hex(bytes.subarray(index*chunkSize,Math.min(bytes.length,(index+1)*chunkSize))));
+    if(parts>3&&index%2===1)await new Promise(resolve=>setTimeout(resolve,0));
+  }
   transferStage('上传原包到百度网盘',record.name||record.id);
   // 分片并行双段直传：整包一次性 POST 会让 Worker 同时持有整包与分片副本，
   // 40MB+ 原包容易撞上 Workers 的内存上限，平台直接回一条没有正文的 503
   // （界面只能显示「百度上传失败（HTTP 503）」）；两段链路串行也慢得多。
-  // 拆成 4MB 分片后，每段都是独立请求，浏览器与 Worker 同时 4 路并行。
-  const began=await baiduBackupRequest('/api/backup/baidu/begin',{method:'POST',headers:requestHeaders({'Content-Type':'application/json'}),body:JSON.stringify({name:fileName,size:bytes.length,md5,blocks,folder:baiduBackupFolder()})},60000);
+  // 拆成 4MB 分片后每片是独立请求，浏览器与 Worker 同时多路并行；5 路是实测
+  // 在手机上既能吃满上行、又不会把内存和连接占满的档位。
+  const began=await baiduBackupRequest('/api/backup/baidu/begin',{method:'POST',headers:requestHeaders({'Content-Type':'application/json'}),body:JSON.stringify({name:fileName,size:bytes.length,md5,blocks,folder:baiduBackupFolder()})},60000,{attempts:2});
   if(began.reused){
     const existing={ok:true,provider:'baidu',key:began.key,fileId:String(began.fs_id||''),bytes:Number(began.bytes)||bytes.length,sha256,reused:true,verified:true};
     await persistPan123BackupResult(record,md5,existing);return existing;
@@ -1847,27 +1855,33 @@ async function backupOriginalToBaidu(record,codec,inMemoryBytes){
   const finalBlocks=[...blocks];
   if(Number(began.parts)>0){
     let finished=0;
-    await mapConcurrent(Array.from({length:parts},(_,index)=>index),4,async index=>{
+    await mapConcurrent(Array.from({length:parts},(_,index)=>index),BAIDU_PART_CONCURRENCY,async index=>{
       const chunk=bytes.subarray(index*chunkSize,Math.min(bytes.length,(index+1)*chunkSize));
+      // 分片本身在 Worker 侧已有 3 次退避重试，这里只补一次「浏览器到 Worker」
+      // 的网络抖动；两层各 3 次会把限流放大成 9 次重传，又慢又更容易最终失败。
       const part=await baiduBackupRequest(`/api/backup/baidu/part?uploadid=${encodeURIComponent(began.uploadid)}&partseq=${index}`,{
         method:'POST',headers:requestHeaders({'Content-Type':'application/octet-stream','X-Baidu-Uploadid':encodeURIComponent(began.uploadid),'X-Baidu-Path':encodeURIComponent(remotePath),'X-Baidu-Filename':encodeURIComponent(fileName),'X-Baidu-Partseq':String(index)}),body:chunk
-      },120000);
+      },120000,{attempts:2});
       if(part.md5)finalBlocks[index]=String(part.md5);
       finished++;
       // 让进度里看得到片数在走，避免大原包被误当成卡死。
       if(!transferController?.signal.aborted)transferStage(`上传原包到百度网盘（${finished}/${parts} 片）`,record.name||record.id);
     });
   }
-  const result=await baiduBackupRequest('/api/backup/baidu/finish',{method:'POST',headers:requestHeaders({'Content-Type':'application/json'}),body:JSON.stringify({name:fileName,size:bytes.length,md5,sha256,blocks:finalBlocks,uploadid:began.uploadid,path:remotePath})},120000,{retryNetwork:false});
+  // finish 现在也允许网络重试：Worker 侧的 create 幂等（同 uploadid + rtype=2，
+  // 撞上「文件已存在」会按大小核对后当成功），丢一个响应不会再让整条主题白传。
+  const result=await baiduBackupRequest('/api/backup/baidu/finish',{method:'POST',headers:requestHeaders({'Content-Type':'application/json'}),body:JSON.stringify({name:fileName,size:bytes.length,md5,sha256,blocks:finalBlocks,uploadid:began.uploadid,path:remotePath})},120000,{attempts:3});
   await persistPan123BackupResult(record,md5,result);
   return result;
 }
 // 百度备份的 API 调用统一走这里：5xx/429/408 与网络超时都是平台或网盘侧的瞬时故障，
-// 各步骤都幂等（begin 命中同名同大小直接复用、分片按 partseq 覆盖、finish 用 uploadid），
-// 重试比让整个主题失败更划算；4xx 业务错误重试无用，立刻抛出并保留真实原因。
-async function baiduBackupRequest(path,options,timeout,{retryNetwork=true}={}){
+// 各步骤都幂等（begin 命中同名同大小直接复用、分片按 partseq 覆盖、finish 由 Worker
+// 侧按 uploadid 幂等创建），重试比让整个主题失败更划算；4xx 业务错误重试无用，
+// 立刻抛出并保留真实原因。attempts 可按步骤收紧——分片在 Worker 里已重试过，
+// 两层都 3 次会把一次限流放大成 9 次 4 MB 重传。
+async function baiduBackupRequest(path,options,timeout,{retryNetwork=true,attempts=3}={}){
   let lastError=null;
-  for(let attempt=0;attempt<3;attempt++){
+  for(let attempt=0;attempt<attempts;attempt++){
     try{
       const response=await transferFetch(apiUrl(path),options,timeout);
       const data=await response.json().catch(()=>({}));

@@ -64,6 +64,7 @@ for (const marker of ["function primeBaiduAuthorize", "function syncBaiduAuthori
     "async function baiduBackupRequest(", "/api/backup/baidu/begin", "/api/backup/baidu/part", "/api/backup/baidu/finish",
     "上传原包到百度网盘（${finished}/${parts} 片）",
     "function createBackupPipeline(", "async function backupOneOriginal(", "backupPipeline?.push(record)",
+    "const BAIDU_PART_CONCURRENCY=5", "{attempts:2}",
     "categories: withBatchCategories(", "tags: withBatchCategories([])", "{ value: \"titleStyle\", label: \"标题样式\"",
     "function setFontPreviewState", "function failFontPreview", "function retryFontPreview", "data-font-retry", "font-specimen-note"]) {
   if (!app.includes(marker)) errors.push(`前端缺少关键回归标记：${marker}`);
@@ -109,7 +110,7 @@ for (const script of ["scripts/remote-import.mjs", "scripts/test-baidu-backup-re
 // 压缩引用映射的规则必须三处一致（浏览器 codec / 客户端映射 / Worker 映射）。
 // 这套断言曾抓到「压缩后主题丢失书架背景、阅读背景和轮播图」的真凶，所以它
 // 必须跟着每次部署一起跑，不能只躺在仓库里当一次性脚本。
-for (const script of ["scripts/test-compress-references.mjs", "scripts/test-library-maintenance.mjs", "scripts/test-baidu-backup.mjs", "scripts/test-baidu-chunked-upload.mjs", "scripts/test-abort-signal-compat.mjs", "scripts/test-baidu-multi-backup.mjs"]) {
+for (const script of ["scripts/test-compress-references.mjs", "scripts/test-library-maintenance.mjs", "scripts/test-baidu-backup.mjs", "scripts/test-baidu-chunked-upload.mjs", "scripts/test-baidu-upload-efficiency.mjs", "scripts/test-abort-signal-compat.mjs", "scripts/test-baidu-multi-backup.mjs"]) {
   const result = spawnSync(process.execPath, [path.join(root, script)], {encoding: "utf8"});
   if (result.status !== 0) errors.push(`${script} 回归测试失败：\n${(result.stdout || result.stderr || "").trim()}`);
 }
@@ -129,6 +130,15 @@ for (const piece of ["async function baiduPrecreateUpload", "async function baid
   "X-Baidu-Uploadid,X-Baidu-Path,X-Baidu-Partseq", "分片超过 4 MB 上限"]) {
   if (!workerApi.includes(piece)) errors.push(`pages/worker-api.js 缺少分片双段直传实现：${piece}`);
 }
+// 目录索引缓存 + 幂等创建：前者把「批量备份时每条主题都翻 3 页目录」压成每批一次，
+// 后者让 create 撞上「文件已存在」时按真实目录核对，而不是把已成功的上传判失败。
+for (const piece of ["const baiduFolderIndexCache = new Map()", "async function baiduFolderIndex(",
+  "async function baiduFindFileFresh(", "async function baiduCreateFileIdempotent(", "function baiduRememberFile(",
+  "const BAIDU_INDEX_TTL = 120 * 1000"]) {
+  if (!workerApi.includes(piece)) errors.push(`pages/worker-api.js 缺少百度目录缓存/幂等创建：${piece}`);
+}
+// 自定义备份目录必须从 JSON 体里读（前端一直发 body.folder），否则设置里的目录被忽略。
+if (!workerApi.includes('folderOverride = ""') || !workerApi.includes("String(payload?.folder")) errors.push("pages/worker-api.js 忽略了前端传来的自定义备份目录");
 for (const route of ['"/api/library" && request.method === "DELETE"', '"/api/private/repack"', '"/api/private/directory"', '"/api/private/seal"', '"/api/backup/123"', '"/api/backup/123/verify"', '"/api/backup/123/list"', '"/api/backup/123/result"', '"/api/jobs"', '"/api/download" && request.method === "GET"']) {
   if (!workerApi.includes(route)) errors.push(`pages/worker-api.js 缺少关键路由：${route}`);
 }
