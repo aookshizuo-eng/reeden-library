@@ -64,7 +64,11 @@ for (const marker of ["function primeBaiduAuthorize", "function syncBaiduAuthori
     "async function baiduBackupRequest(", "/api/backup/baidu/begin", "/api/backup/baidu/part", "/api/backup/baidu/finish",
     "上传原包到百度网盘（${finished}/${parts} 片）",
     "function createBackupPipeline(", "async function backupOneOriginal(", "backupPipeline?.push(record)",
-    "const BAIDU_PART_CONCURRENCY=5", "{attempts:2}",
+    "const BAIDU_PART_CONCURRENCY=3", "{attempts:2}",
+    // 大对象单路上传 + 边缘 5xx 重试：前者防止几个 40 MB 原包同时把 Worker 内存顶满，
+    // 后者防止一次瞬时 503 就把整条主题判失败（并把 HTML 错误页当正文显示出来）。
+    "const UPLOAD_SLOTS = 4, HEAVY_UPLOAD_BYTES = 8 * 1024 * 1024", "function withHeavyUploadSlot(",
+    "const TRANSIENT_UPLOAD_STATUS", "function looksLikeHtml(", "Cloudflare 边缘节点返回了临时错误页",
     "categories: withBatchCategories(", "tags: withBatchCategories([])", "{ value: \"titleStyle\", label: \"标题样式\"",
     "function setFontPreviewState", "function failFontPreview", "function retryFontPreview", "data-font-retry", "font-specimen-note"]) {
   if (!app.includes(marker)) errors.push(`前端缺少关键回归标记：${marker}`);
@@ -130,6 +134,20 @@ for (const piece of ["async function baiduPrecreateUpload", "async function baid
   "X-Baidu-Uploadid,X-Baidu-Path,X-Baidu-Partseq", "分片超过 4 MB 上限"]) {
   if (!workerApi.includes(piece)) errors.push(`pages/worker-api.js 缺少分片双段直传实现：${piece}`);
 }
+// 大对象必须流式写 R2：整块 arrayBuffer + digest + put 会把同一份字节在 isolate
+// 里存三份，40 MB 主题并发几个就撞 128 MB 上限，Cloudflare 直接回 503 HTML 页。
+for (const piece of ["const STREAM_UPLOAD_BYTES = 4 * 1024 * 1024", "async function putObjectStreaming(",
+  "function newDigestStream(", "await Promise.race([hasher.digest"]) {
+  if (!workerApi.includes(piece)) errors.push(`pages/worker-api.js 缺少大对象流式写入 R2：${piece}`);
+}
+{
+  const start = workerApi.indexOf("async function putObject(request, env, spec)");
+  const end = workerApi.indexOf("async function putObjectStreaming(", start);
+  const src = start >= 0 && end > start ? workerApi.slice(start, end) : "";
+  if (!src) errors.push("pages/worker-api.js 里找不到 putObject，无法确认大对象是否流式写入");
+  else if (src.indexOf("putObjectStreaming(") < 0 || src.indexOf("putObjectStreaming(") > src.indexOf("request.arrayBuffer()"))
+    errors.push("pages/worker-api.js 的 putObject 先整块 arrayBuffer 再分流，大对象仍会把 isolate 内存顶满（503 的来源）");
+}
 // 目录清单持久化到 R2 + 幂等创建：整份清单只翻一次就落盘，之后每条主题只比对
 // 这一份记录（冷启动也不用再翻 3 页），后者让 create 撞上「文件已存在」时按真实
 // 目录核对，而不是把已成功的上传判失败。
@@ -173,6 +191,11 @@ if (!workerApi.includes("async function loginPan123") || !workerApi.includes('ur
 if (!app.includes("if (quiet) return data;")) errors.push("site/app.js 的 quiet 刷新又渲染了备份清单");
 if (!app.includes("function objectLabel") || !app.includes("objectFileName")) errors.push("site/app.js 缺少可读对象名生成");
 if (!app.includes('"X-Content-SHA256": sha')) errors.push("site/app.js 上传时未声明内容摘要，Worker 无法校验");
+// 边缘错误页是 HTML：以前会被当成 detail 原样显示，界面上就是一大段
+// 「上传失败（503）：<!DOCTYPE html>…」。必须识别并给出可重试的短文案。
+if (app.includes("const detail = data.error || data.message || responseText.trim()"))
+  errors.push("site/app.js 又把响应正文原样当错误显示，Cloudflare 的 503 HTML 页面会整段糊在界面上");
+if (!app.includes("while (!response.ok && retries < 2")) errors.push("site/app.js 上传缺少瞬时 5xx 重试，一次边缘抖动就会把整个主题判失败");
 if (!workerApi.includes('"stage", "current"')) errors.push("pages/worker-api.js 的 updateJob 丢弃 current，后台任务看不出在传哪个文件");
 if (!workerApi.includes("const hasAutoCategories = Object.hasOwn(payload, \"auto_categories\")") || !workerApi.includes('kind === "theme" && hasAutoCategories ? {auto_categories')) errors.push("pages/worker-api.js 的分类接口不能清除自动生成的类别，用户删掉的 auto tag 会复活");
 if (!workerApi.includes("async function savePan123DirectResult") || !workerApi.includes("return savePan123DirectResult(request, env)")) errors.push("pages/worker-api.js 缺少浏览器直连备份的结果写回接口，直连上传会无处落库");

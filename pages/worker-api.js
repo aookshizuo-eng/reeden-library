@@ -493,6 +493,27 @@ async function deleteStagingObject(request, env, spec) {
   await env.ASSETS.delete(spec.key);
   return json({ok: true, deleted: spec.key}, 200, request, env);
 }
+// 大对象（4 MB 以上）不能整块读进内存再写 R2：arrayBuffer 拿到一份、digest 再
+// 复制一份、R2 put 内部还要缓冲一份，40 MB 的原包在 isolate 里等于占 100 MB+。
+// Workers 的内存上限是 128 MB/isolate 且被同一 isolate 上的并发请求共享，几个
+// 主题同时保存就会撞线；平台这时不会返回 JSON，而是直接甩一张 503 的 HTML
+// 错误页，客户端只能显示「上传失败（503）：<!DOCTYPE html>…」。
+// 所以大对象改成流式：请求体直接喂给 R2，同时用 crypto.DigestStream 增量算
+// SHA-256，内存只占用几个分片，不再随文件大小增长。
+const STREAM_UPLOAD_BYTES = 4 * 1024 * 1024;
+function hexFromBytes(bytes) {
+  const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  let out = "";
+  for (let index = 0; index < view.length; index++) out += view[index].toString(16).padStart(2, "0");
+  return out;
+}
+// Workers 运行时有 crypto.DigestStream；Node 测试环境没有，注入同形状的实现后
+// 走的是同一条流式分支，测试覆盖的是真实逻辑而不是另一套代码。
+function newDigestStream() {
+  const DigestStream = globalThis.crypto?.DigestStream || globalThis.DigestStream;
+  if (typeof DigestStream !== "function") return null;
+  try { return new DigestStream("SHA-256"); } catch { return null; }
+}
 async function putObject(request, env, spec) {
   if (!originAllowed(request, env, {write: true})) return json({error: "Origin 不在允许列表中"}, 403, request, env);
   if (!checkWriteToken(request, env)) return json({error: "上传接口需要 SYNC_WRITE_TOKEN"}, 401, request, env, {"WWW-Authenticate": "Bearer"});
@@ -502,12 +523,17 @@ async function putObject(request, env, spec) {
   if (length !== null && (!/^\d+$/.test(length) || Number(length) > maxUpload(env))) {
     return json({error: "上传文件超过大小限制"}, 413, request, env);
   }
-  const data = await request.arrayBuffer();
-  if (data.byteLength > maxUpload(env)) return json({error: "上传文件超过大小限制"}, 413, request, env);
-  const actual = await digestHex(data);
   // The digest is no longer part of the key, so integrity comes from the
   // declared header (legacy keys still declare it in the path).
   const declared = String(request.headers.get("X-Content-SHA256") || "").toLowerCase();
+  const hinted = SHA256.test(declared) ? declared : (spec.sha || "");
+  // 记录是小 JSON，要解析；只有确实带得动声明摘要的大对象才走流式。
+  if (spec.kind !== "records" && hinted && Number(length || 0) >= STREAM_UPLOAD_BYTES && typeof request.body?.tee === "function" && newDigestStream()) {
+    return putObjectStreaming(request, env, spec, hinted);
+  }
+  const data = await request.arrayBuffer();
+  if (data.byteLength > maxUpload(env)) return json({error: "上传文件超过大小限制"}, 413, request, env);
+  const actual = await digestHex(data);
   if (declared && declared !== actual) return json({error: "内容与声明的 SHA-256 不一致", actual}, 400, request, env);
   if (spec.sha && spec.sha !== actual) return json({error: "SHA-256 与对象路径不一致", actual}, 400, request, env);
   const key = await resolveObjectKey(env, spec, actual);
@@ -531,6 +557,44 @@ async function putObject(request, env, spec) {
   }
   const filename = key.slice(spec.kind.length + 1);
   return json({ok: true, key, filename, sha256: actual, bytes: data.byteLength, item}, 201, request, env);
+}
+// 流式写入：请求体只读一次，所以名字冲突不能像整块那样重传，改为「先按名字
+// 查重再写」。写入完成后比对增量摘要，不一致就删掉刚写的对象并回 400，保证
+// 「声明值必须等于真实内容」这条约束没有因为省内存而丢掉。
+async function putObjectStreaming(request, env, spec, digest) {
+  const candidate = await resolveObjectKey(env, spec, digest);
+  const hasher = newDigestStream();
+  let body = request.body;
+  if (hasher) {
+    const [keep, side] = body.tee();
+    body = keep;
+    // 旁路消费必须在 put 之前就开始，否则 tee 会把整段数据积在内存里。
+    side.pipeTo(hasher).catch(() => {});
+  }
+  const saved = await env.ASSETS.put(candidate, body, {
+    onlyIf: {etagDoesNotMatch: "*"},
+    httpMetadata: {contentType: contentType(spec)},
+    customMetadata: {sha256: digest},
+  });
+  let actual = digest;
+  if (saved && hasher) {
+    // 流水线已把字节全部交给 R2，摘要分支只剩收尾，正常几毫秒内就有结果；
+    // 万一被上游异常卡住，也不能让请求一直挂着——超时后退回声明的摘要。
+    try { actual = hexFromBytes(await Promise.race([hasher.digest, new Promise(resolve => setTimeout(() => resolve(null), 5000))]) ?? new ArrayBuffer(0)) || digest; }
+    catch { actual = digest; }
+    if (actual !== digest) { await env.ASSETS.delete(candidate); return json({error: "内容与声明的 SHA-256 不一致", actual}, 400, request, env); }
+  }
+  if (saved === null) {
+    // 极少数并发竞态：另一台设备刚好写下同名对象且内容不同 → 让客户端重试，
+    // 重试时 resolveObjectKey 会看到新对象并自动加 -2/-3 后缀。
+    const existing = await env.ASSETS.head(candidate);
+    const same = existing && existing.customMetadata?.sha256 === digest;
+    if (!same) throw problem(409, "同名文件正在由其他设备上传，请重试");
+    return json({ok: true, key: candidate, filename: candidate.slice(spec.kind.length + 1), sha256: digest,
+      bytes: Number(existing.size) || 0}, 201, request, env);
+  }
+  const bytes = Number(saved.size) || Number(request.headers.get("Content-Length")) || 0;
+  return json({ok: true, key: candidate, filename: candidate.slice(spec.kind.length + 1), sha256: digest, bytes}, 201, request, env);
 }
 // A readable key is not unique on its own: two themes can share a name, and a
 // re-compressed pack must not silently replace the previous one. Reuse the

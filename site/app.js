@@ -909,11 +909,10 @@ async function api(path, options = {}) {
     }
     if (apiBase && [404, 405, 500, 502, 503].includes(response.status)) {
       markRemoteUnavailable(`HTTP ${response.status}`);
-      const contentType = response.headers.get("content-type") || "";
-      const detail = data.error || data.message || (contentType.includes("text/html") ? "同步服务正在部署或暂时不可用，请稍后刷新" : responseText.trim().slice(0, 240));
+      const detail = data.error || data.message || (looksLikeHtml(responseText, response) ? "同步服务正在部署或暂时不可用，请稍后刷新" : responseText.trim().slice(0, 240));
       throw new Error(`同步 API 暂不可用（HTTP ${response.status}）${detail ? `：${detail}` : ""}，未执行压缩或上传`);
     }
-    const detail = data.error || data.message || responseText.trim().slice(0, 240);
+    const detail = data.error || data.message || (looksLikeHtml(responseText, response) ? "服务器返回了临时错误页，稍后重试即可" : responseText.trim().slice(0, 240));
     throw new Error(`请求失败（${response.status}）${detail ? `：${detail}` : ""}`);
   }
   if (apiBase && remoteUnavailable) { remoteUnavailable = false; updateRuntimeMode(); }
@@ -1781,9 +1780,12 @@ async function pan123DirectBackup(record,codec,config,inMemoryBytes,context){
   const reused={ok:true,provider:'123pan',key:folder?`${folder}/${fileName}`:fileName,fileId:String(stored.FileId),bytes:bytes.length,sha256,reused:true};
   await persistPan123BackupResult(record,md5,reused);return reused;
 }
-// 原包分片的并发档位：手机上 5 路能基本吃满上行，又不至于把连接和内存占满
-// （两条主题同时在传时，浏览器侧最多 10 个 4 MB 分片在飞）。
-const BAIDU_PART_CONCURRENCY=5;
+// 原包分片的并发档位：每片都要经 Worker 中转（Worker 里是一片 4 MB 的缓冲，
+// 加上转发给百度时的 multipart 副本，一片约 12 MB 常驻）。5 路 × 两条主题流水线
+// 就是 10 片同时在 Worker 内存里，再叠加一个 40 MB 的压缩包上传，很容易撞上
+// 128 MB/isolate 的上限，平台随即回 503 HTML 错误页。降到 3 路：两条主题最多
+// 6 片（约 70 MB），配合下面的大对象单路上传，峰值稳定在安全线以内。
+const BAIDU_PART_CONCURRENCY=3;
 // 百度上传接口不支持跨域，字节必须经 Worker 中转。为避免 123 那种「本地字节
 // 丢了就误判失败」，这里同样先查百度目录：同路径同大小即幂等补记，不重传。
 async function backupOriginalToBaidu(record,codec,inMemoryBytes){
@@ -2504,10 +2506,27 @@ function objectFileName(sha, extension, label) {
   const safe = objectLabel(label);
   return safe ? `${safe}.${extension}` : `${sha}.${extension}`;
 }
+// 上传并发分两档：预览图、字体、记录这些小对象 4 路并行；8 MB 以上的大对象
+// 单路串行。瓶颈不在带宽，而在 Worker 侧——一个 isolate 的内存被同一时刻的并发
+// 请求共用，几个 40 MB 原包同时进来会把 128 MB 用满，平台不会返回 JSON，而是
+// 直接甩一张 503 的 HTML 错误页，界面就成了「上传失败（503）：<!DOCTYPE html>…」。
+const UPLOAD_SLOTS = 4, HEAVY_UPLOAD_BYTES = 8 * 1024 * 1024;
 let uploadActive=0;const uploadWaiting=[],uploadAttempts=new Set();
+let heavyUploadActive=false;const heavyUploadWaiting=[];
 async function withUploadSlot(action) {
-  if(uploadActive>=4)await new Promise(resolve=>uploadWaiting.push(resolve));else uploadActive++;
+  if(uploadActive>=UPLOAD_SLOTS)await new Promise(resolve=>uploadWaiting.push(resolve));else uploadActive++;
   try{return await action();}finally{if(uploadWaiting.length)uploadWaiting.shift()();else uploadActive--;}
+}
+async function withHeavyUploadSlot(action) {
+  if(heavyUploadActive)await new Promise(resolve=>heavyUploadWaiting.push(resolve));else heavyUploadActive=true;
+  try{return await action();}finally{if(heavyUploadWaiting.length)heavyUploadWaiting.shift()();else heavyUploadActive=false;}
+}
+// 边缘 503/429、以及「返回 HTML 而不是 JSON」都是瞬时故障：Worker 被换 isolate、
+// 平台丢弃请求、CDN 临时错误页。重试一两次通常就过去了；直接判失败只会把一次
+// 抖动放大成「这个主题保存失败，请重新确认」。
+const TRANSIENT_UPLOAD_STATUS = new Set([408, 425, 429, 500, 502, 503, 504]);
+function looksLikeHtml(text, response) {
+  return /^\s*</.test(String(text || "")) || /text\/html/i.test(response?.headers?.get("Content-Type") || "");
 }
 async function uploadBrowserObject(kind, sha, extension, body, contentType, label = "", targetRecord = null) {
   const path = `/api/objects/${encodeURIComponent(kind)}/${encodeURIComponent(objectFileName(sha, extension, label))}`;
@@ -2524,25 +2543,38 @@ async function uploadBrowserObject(kind, sha, extension, body, contentType, labe
   // Worker deployments reject PUT with 405; retrying as POST keeps the same
   // content-addressed endpoint while the Worker accepts both methods.
   uploadAttempts.add(path+"|"+sha);
-  let response = await withUploadSlot(()=>request("PUT"));
-  if (response.status === 405) response = await withUploadSlot(()=>request("POST"));
+  const heavy = (body?.byteLength || body?.size || 0) >= HEAVY_UPLOAD_BYTES && kind !== "records";
+  const send = (method) => (heavy ? withHeavyUploadSlot(() => request(method)) : withUploadSlot(() => request(method)));
+  let response = await send("PUT");
+  if (response.status === 405) response = await send("POST");
+  let text = await response.text();
+  let retries = 0;
+  while (!response.ok && retries < 2 && (TRANSIENT_UPLOAD_STATUS.has(response.status) || looksLikeHtml(text, response))) {
+    retries++;
+    transferStage(`上传被网络抖断，重试（第 ${retries} 次）`, label || sha.slice(0, 8));
+    await new Promise(resolve => setTimeout(resolve, 500 * retries + Math.random() * 500));
+    response = await send("PUT");
+    text = await response.text();
+  }
   if (!response.ok) {
-    const responseText = await response.text();
     let data = {};
-    try { data = responseText ? JSON.parse(responseText) : {}; } catch {}
+    try { data = text ? JSON.parse(text) : {}; } catch {}
     if (response.status === 401) {
       throw new Error("当前设备缺少正确的写入 Token。请导入已有设备的加密配置或填写正确 Token；重复保存同一个错误 Token 不会恢复权限。");
     }
     if (response.status === 405) {
       throw new Error("同步 API 返回 405：请确认填写的是带 API 的 Pages 地址或 Worker 地址，而不是 GitHub Pages 或控制台地址，并重新部署最新 Worker");
     }
-    const detail = data.error || data.message || responseText.trim().slice(0, 240);
+    if (looksLikeHtml(text, response)) {
+      throw new Error(`上传失败（HTTP ${response.status}：Cloudflare 边缘节点返回了临时错误页${retries ? `，已自动重试 ${retries} 次` : ""}）。服务器没有收到这次上传，文件仍在本机，稍后重试即可。`);
+    }
+    const detail = data.error || data.message || String(text || "").trim().slice(0, 240);
     throw new Error(`上传失败（${response.status}）${detail ? `：${detail}` : ""}`);
   }
   // The Worker may rename the object to avoid a name clash, so keep whatever
   // filename it actually stored; later reads and deletes must hit that object.
   let stored = null;
-  try { stored = await response.json(); } catch {}
+  try { stored = text ? JSON.parse(text) : null; } catch {}
   if(targetRecord && stored?.item)Object.assign(targetRecord,stored.item);
   if (stored?.filename) return `/api/objects/${encodeURIComponent(kind)}/${encodeURIComponent(stored.filename)}`;
   return path;

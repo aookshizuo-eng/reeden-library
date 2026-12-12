@@ -44,6 +44,39 @@ assert.equal((await clash.json()).filename, "图标-压缩-2.svg");
 // A declared digest that does not match the body is rejected.
 const mismatch = await handle(new Request(`https://worker.example${plainPath}`, {method: "PUT", headers: headers({"Content-Type": "image/svg+xml", "X-Content-SHA256": otherSha}), body: svg}), env);
 assert.equal(mismatch.status, 400);
+// 大对象（≥4 MB）必须走流式写入，不能整块 arrayBuffer：40 MB 的压缩包在
+// isolate 里会被复制两三份，并发几个主题就撞 128 MB 上限，平台直接回一张
+// 503 HTML 错误页（客户端只能显示「上传失败（503）：<!DOCTYPE html>…」）。
+const bigPack = new Uint8Array(5 * 1024 * 1024);
+for (let index = 0; index < bigPack.length; index++) bigPack[index] = index % 251;
+const bigSha = await sha256(bigPack);
+const bigPath = `/api/objects/compressed/${encodeURIComponent("大包-压缩.red")}`;
+// 记录 R2 收到的是流还是整块字节：证明大对象确实走了流式分支，而不是
+// 「测试碰巧小到没触发」。
+const streamedKeys = [];
+const rawPut = env.ASSETS.put.bind(env.ASSETS);
+env.ASSETS.put = (key, data, options) => { if (data instanceof ReadableStream) streamedKeys.push(key); return rawPut(key, data, options); };
+const bigPut = await handle(new Request(`https://worker.example${bigPath}`, {method: "PUT",
+  headers: headers({"Content-Type": "application/octet-stream", "X-Content-SHA256": bigSha, "Content-Length": String(bigPack.length)}), body: bigPack}), env);
+assert.equal(bigPut.status, 201, await bigPut.clone().text());
+const bigSaved = await bigPut.json();
+assert.equal(bigSaved.sha256, bigSha);
+assert.equal(bigSaved.bytes, bigPack.length);
+assert.ok(streamedKeys.includes("compressed/大包-压缩.red"), "5 MB 的包必须流式写入 R2，不能整块进内存");
+const bigObject = await env.ASSETS.head("compressed/大包-压缩.red");
+assert.equal(bigObject.customMetadata.sha256, bigSha);
+assert.equal(bigObject.size, bigPack.length);
+// 流式写入仍然要校验声明摘要：不一致必须 400，且不能留下半截对象。
+const freshBigPath = `/api/objects/compressed/${encodeURIComponent("待核对-压缩.red")}`;
+const bogusSha = "b".repeat(64);
+const badBig = await handle(new Request(`https://worker.example${freshBigPath}`, {method: "PUT",
+  headers: headers({"Content-Type": "application/octet-stream", "X-Content-SHA256": bogusSha, "Content-Length": String(bigPack.length)}), body: bigPack}), env);
+assert.equal(badBig.status, 400);
+assert.equal(await env.ASSETS.head("compressed/待核对-压缩.red"), null);
+// 同名同内容的大包重复上传必须复用，不产生第二份。
+const bigAgain = await handle(new Request(`https://worker.example${bigPath}`, {method: "PUT",
+  headers: headers({"Content-Type": "application/octet-stream", "X-Content-SHA256": bigSha, "Content-Length": String(bigPack.length)}), body: bigPack}), env);
+assert.equal((await bigAgain.json()).filename, "大包-压缩.red");
 const put = await handle(new Request(`https://worker.example/api/objects/assets/${svgSha}.svg`, {method: "PUT", headers: headers({"Content-Type": "image/svg+xml"}), body: svg}), env);
 assert.equal(put.status, 201);
 const read = await handle(new Request(`https://worker.example/api/objects/assets/${svgSha}.svg`, {headers: {Origin: origin}}), env);
