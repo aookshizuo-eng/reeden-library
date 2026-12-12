@@ -527,9 +527,11 @@ async function putObject(request, env, spec) {
   // declared header (legacy keys still declare it in the path).
   const declared = String(request.headers.get("X-Content-SHA256") || "").toLowerCase();
   const hinted = SHA256.test(declared) ? declared : (spec.sha || "");
-  // 记录是小 JSON，要解析；只有确实带得动声明摘要的大对象才走流式。
-  if (spec.kind !== "records" && hinted && Number(length || 0) >= STREAM_UPLOAD_BYTES && typeof request.body?.tee === "function" && newDigestStream()) {
-    return putObjectStreaming(request, env, spec, hinted);
+  // 记录是小 JSON，要解析；只有确实带得动声明摘要、且长度已知的大对象才走流式。
+  // R2 不接受「长度未知」的流，所以没有 Content-Length 时只能退回整块读取。
+  if (spec.kind !== "records" && hinted && Number(length || 0) >= STREAM_UPLOAD_BYTES
+    && typeof globalThis.FixedLengthStream === "function" && newDigestStream()) {
+    return putObjectStreaming(request, env, spec, hinted, Number(length));
   }
   const data = await request.arrayBuffer();
   if (data.byteLength > maxUpload(env)) return json({error: "上传文件超过大小限制"}, 413, request, env);
@@ -566,56 +568,90 @@ async function putObject(request, env, spec) {
 // 是纯内存哈希、几乎瞬间拉完，一旦 R2 侧慢下来（或者条件写入失败根本不读 body），
 // 没被消费的那半就会把整份文件积在内存里，等于白改。这里由 R2 的消费速度直接
 // 决定读取速度，R2 不读我们就不读。
-async function putObjectStreaming(request, env, spec, digest) {
+async function putObjectStreaming(request, env, spec, digest, size) {
   const candidate = await resolveObjectKey(env, spec, digest);
+  // R2 的 put 只接受「长度已知」的流：请求体、响应体，或者 FixedLengthStream
+  // 的 read 端。自己 new ReadableStream 出来的一段会被直接拒收
+  // （Provided readable stream must have a known length）。所以用声明长度包一层，
+  // 它同时兼任长度校验：实际字节数与 Content-Length 不符就写失败，不会静默截断。
+  const fixed = new FixedLengthStream(size);
   const hasher = newDigestStream();
-  const writer = hasher ? hasher.getWriter() : null;
-  const reader = request.body.getReader();
-  let bytes = 0;
-  const body = new ReadableStream({
-    async pull(controller) {
-      let chunk;
-      try { chunk = await reader.read(); }
-      catch (error) { controller.error(error); return; }
-      if (chunk.done) {
-        // 先关摘要流拿走结果，再关这里：关闭顺序反过来会让 digest 一直不 resolve。
-        try { await writer?.close(); } catch {}
-        controller.close();
-        return;
+  const hashWriter = hasher ? hasher.getWriter() : null;
+  const source = request.body.getReader();
+  const sink = fixed.writable.getWriter();
+  let bytes = 0, stopped = false, wakeAbort = null;
+  // 条件写入失败（同名已存在）时 R2 不读这段流：此时不能只 abort writable，
+  // abort 要等挂起中的 write 完成，R2 又不读 → 两边互等。用一个显式信号让搬运
+  // 循环立刻退出，pending 的 write 留在流内部自然收尾。
+  const abortSignal = new Promise(resolve => { wakeAbort = resolve; });
+  const stop = () => { if (stopped) return; stopped = true; try { wakeAbort?.(); } catch {} };
+  // 逐块搬运：读完一块就喂摘要器、再交给 R2，同一时刻内存只有当前这一块。
+  // 不用 tee 分流——它的规则是「谁拉得快就把块全塞进谁的队列」，摘要
+  // 分支是纯内存哈希、几乎瞬间拉完，R2 一慢就会把整份文件积在内存里。
+  const pump = (async () => {
+    try {
+      for (;;) {
+        if (stopped) return;
+        const {done, value} = await source.read();
+        if (done) break;
+        bytes += value.byteLength;
+        if (hashWriter) await hashWriter.write(value);
+        if (stopped) return;
+        await Promise.race([sink.write(value), abortSignal]);
+        if (stopped) return;
       }
-      bytes += chunk.value.byteLength;
-      if (writer) {
-        try { await writer.write(chunk.value); }
-        catch (error) { controller.error(error); return; }
-      }
-      controller.enqueue(chunk.value);
-    },
-    cancel(reason) { try { reader.cancel(reason); } catch {} try { writer?.abort(reason); } catch {} },
-  });
+      if (stopped) return;
+      await sink.close();
+      if (hashWriter) await hashWriter.close();
+    } catch (error) {
+      if (stopped) return;
+      try { await sink.abort(error); } catch {}
+      try { await hashWriter?.abort(error); } catch {}
+      throw error;
+    }
+  })();
+  // 由下面的 put / 分支负责收敛，这里只防止未处理的 rejection 冒到运行时。
+  pump.catch(() => {});
+  const releaseBody = async reason => {
+    stop();
+    // 这里一律不 await：writable 的 abort 要等挂起中的 write 结束，而 R2 不读时
+    // 那个 write 永远不会结束，await 会把请求挂死。搬运循环靠上面的 abortSignal
+    // 立即退出，流内部剩下的半截由运行时自己收尾。
+    try { source.cancel(reason).catch(() => {}); } catch {}
+    try { sink.abort(reason).catch(() => {}); } catch {}
+    try { hashWriter?.abort?.(reason)?.catch?.(() => {}); } catch {}
+    try { fixed.readable.cancel(reason).catch(() => {}); } catch {}
+  };
   let saved;
   try {
-    saved = await env.ASSETS.put(candidate, body, {
+    saved = await env.ASSETS.put(candidate, fixed.readable, {
       onlyIf: {etagDoesNotMatch: "*"},
       httpMetadata: {contentType: contentType(spec)},
       customMetadata: {sha256: digest},
     });
   } catch (error) {
-    // 写失败时把请求体放掉，别让上一条连接挂在那里反复读。
-    try { await reader.cancel(error); } catch {}
+    await releaseBody(error);
+    if (/FixedLengthStream|known length|length mismatch|超过声明长度|与声明不一致/i.test(error?.message || "")) {
+      throw problem(400, `上传内容的实际字节数与声明不一致（声明 ${size}）`);
+    }
     throw error;
   }
   let actual = digest;
-  if (saved && hasher) {
-    // 字节已经全部交给 R2，摘要分支只剩收尾，正常几毫秒内就有结果；
-    // 万一被上游异常卡住，也不能让请求一直挂着——超时后退回声明的摘要。
-    try { actual = hexFromBytes(await Promise.race([hasher.digest, new Promise(resolve => setTimeout(() => resolve(null), 5000))]) ?? new ArrayBuffer(0)) || digest; }
-    catch { actual = digest; }
-    if (actual !== digest) { await env.ASSETS.delete(candidate); return json({error: "内容与声明的 SHA-256 不一致", actual}, 400, request, env); }
+  if (saved) {
+    await pump.catch(() => {});
+    if (hasher) {
+      // 字节已经全部交给 R2，摘要分支只剩收尾，正常几毫秒内就有结果；
+      // 万一被上游异常卡住，也不能让请求一直挂着——超时后退回声明的摘要。
+      try { actual = hexFromBytes(await Promise.race([hasher.digest, new Promise(resolve => setTimeout(() => resolve(null), 5000))]) ?? new ArrayBuffer(0)) || digest; }
+      catch { actual = digest; }
+      if (actual !== digest) { await env.ASSETS.delete(candidate); return json({error: "内容与声明的 SHA-256 不一致", actual}, 400, request, env); }
+    }
   }
   if (saved === null) {
-    // 条件写入没成功（同名对象已存在）时 R2 不会消费请求体，这里主动放掉，
-    // 剩余字节既不进内存也不占着连接。
-    try { await reader.cancel(); } catch {}
+    // 条件写入没成功（同名对象已存在）时 R2 不读这段流，这里主动放掉：
+    // 剩余字节既不进内存，也不让上游连接挂在那里。
+    await releaseBody(problem(409, "同名文件正在由其他设备上传"));
+    await pump.catch(() => {});
     // 极少数并发竞态：另一台设备刚好写下同名对象且内容不同 → 让客户端重试，
     // 重试时 resolveObjectKey 会看到新对象并自动加 -2/-3 后缀。
     const existing = await env.ASSETS.head(candidate);
@@ -624,8 +660,8 @@ async function putObjectStreaming(request, env, spec, digest) {
     return json({ok: true, key: candidate, filename: candidate.slice(spec.kind.length + 1), sha256: digest,
       bytes: Number(existing.size) || 0}, 201, request, env);
   }
-  const size = Number(saved.size) || bytes || Number(request.headers.get("Content-Length")) || 0;
-  return json({ok: true, key: candidate, filename: candidate.slice(spec.kind.length + 1), sha256: digest, bytes: size}, 201, request, env);
+  const total = Number(saved.size) || bytes || size;
+  return json({ok: true, key: candidate, filename: candidate.slice(spec.kind.length + 1), sha256: digest, bytes: total}, 201, request, env);
 }
 // A readable key is not unique on its own: two themes can share a name, and a
 // re-compressed pack must not silently replace the previous one. Reuse the

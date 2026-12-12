@@ -108,6 +108,18 @@ const race = await handle(new Request(`https://worker.example${abortPath}`, {met
 assert.equal(race.status, 409, `同名冲突应回 409 让客户端换名重试：${await race.clone().text()}`);
 assert.ok(abortRead <= 128 * 1024, `冲突时不得把整份请求体读进内存，实际读了 ${abortRead} 字节（总 ${bigPack.length}）`);
 env.ASSETS.put = rawPutRace;
+// 声明长度与实际字节数不符时必须失败：R2 只接受长度已知的流，FixedLengthStream
+// 会在这里兜住——客户端声明的 Content-Length 与实际不符，不能静默写进一个
+// 长度错误的文件，更不能留下半截对象。
+const liePath = `/api/objects/compressed/${encodeURIComponent("长度不符-压缩.red")}`;
+const lieBody = new ReadableStream({
+  start(controller) { controller.enqueue(bigPack.subarray(0, 1024 * 1024)); controller.close(); },
+});
+const lied = await handle(new Request(`https://worker.example${liePath}`, {method: "PUT", duplex: "half",
+  headers: headers({"Content-Type": "application/octet-stream", "X-Content-SHA256": bigSha, "Content-Length": String(bigPack.length)}),
+  body: lieBody}), env);
+assert.equal(lied.status, 400, `长度不符必须回 400：${await lied.clone().text()}`);
+assert.equal(await env.ASSETS.head("compressed/长度不符-压缩.red"), null, "长度不符时不得留下对象");
 const put = await handle(new Request(`https://worker.example/api/objects/assets/${svgSha}.svg`, {method: "PUT", headers: headers({"Content-Type": "image/svg+xml"}), body: svg}), env);
 assert.equal(put.status, 201);
 const read = await handle(new Request(`https://worker.example/api/objects/assets/${svgSha}.svg`, {headers: {Origin: origin}}), env);

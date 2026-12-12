@@ -16,6 +16,29 @@ if (typeof globalThis.DigestStream !== 'function') {
     }
   };
 }
+// Workers 的 R2 只接受「长度已知」的流：请求体 / 响应体 / FixedLengthStream 的
+// read 端。Node 没有 FixedLengthStream，这里注入同语义实现，让流式上传分支在测试
+// 里跑的是真实代码路径；写入超过声明长度、或关闭时不足，都必须抛错。
+if (typeof globalThis.FixedLengthStream !== 'function') {
+  globalThis.FixedLengthStream = class FixedLengthStream {
+    constructor(expectedLength) {
+      const expected = Number(expectedLength);
+      let written = 0;
+      const stream = new TransformStream({
+        transform(chunk, controller) {
+          written += chunk.byteLength;
+          if (written > expected) throw new Error(`FixedLengthStream: 写入超过声明长度 ${expected}`);
+          controller.enqueue(chunk);
+        },
+        flush() {
+          if (written !== expected) throw new Error(`FixedLengthStream: 实际 ${written} 字节与声明 ${expected} 不一致`);
+        },
+      });
+      this.readable = stream.readable;
+      this.writable = stream.writable;
+    }
+  };
+}
 export class MemoryR2 {
   items=new Map();gets=0;lists=0;readKeys=[];
   async put(key,data,options={}) {

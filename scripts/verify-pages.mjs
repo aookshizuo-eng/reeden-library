@@ -137,7 +137,8 @@ for (const piece of ["async function baiduPrecreateUpload", "async function baid
 // 大对象必须流式写 R2：整块 arrayBuffer + digest + put 会把同一份字节在 isolate
 // 里存三份，40 MB 主题并发几个就撞 128 MB 上限，Cloudflare 直接回 503 HTML 页。
 for (const piece of ["const STREAM_UPLOAD_BYTES = 4 * 1024 * 1024", "async function putObjectStreaming(",
-  "function newDigestStream(", "await Promise.race([hasher.digest", "request.body.getReader()"]) {
+  "function newDigestStream(", "await Promise.race([hasher.digest", "request.body.getReader()",
+  "new FixedLengthStream(size)", "env.ASSETS.put(candidate, fixed.readable"]) {
   if (!workerApi.includes(piece)) errors.push(`pages/worker-api.js 缺少大对象流式写入 R2：${piece}`);
 }
 {
@@ -153,8 +154,8 @@ for (const piece of ["const STREAM_UPLOAD_BYTES = 4 * 1024 * 1024", "async funct
   // 积在内存里（R2 条件写入失败时根本不读 body，等于把 40 MB 白白驻留）。
   const start = workerApi.indexOf("async function putObjectStreaming(");
   const src = start >= 0 ? workerApi.slice(start, start + 3200) : "";
-  if (/\.tee\(\)/.test(src)) errors.push("pages/worker-api.js 的流式上传又用 body.tee() 分摘要了，冲突时会把整份文件驻留内存");
-  if (src && !/reader\.cancel/.test(src)) errors.push("pages/worker-api.js 的流式上传没有在失败路径放掉请求体，连接会挂住");
+  if (/body\.tee\(/.test(src) || /\.tee\(\)\s*;/.test(src)) errors.push("pages/worker-api.js 的流式上传又用 tee 分摘要了，冲突时会把整份文件驻留内存");
+  if (src && !/source\.cancel/.test(src)) errors.push("pages/worker-api.js 的流式上传没有在失败路径放掉请求体，连接会挂住");
 }
 // 目录清单持久化到 R2 + 幂等创建：整份清单只翻一次就落盘，之后每条主题只比对
 // 这一份记录（冷启动也不用再翻 3 页），后者让 create 撞上「文件已存在」时按真实
