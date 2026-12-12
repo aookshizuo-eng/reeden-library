@@ -3,8 +3,9 @@
 // 的查重要翻 3 页，每页 200~450ms、响应体几百 KB 还要 Worker 解析。以前每条主题
 // 都要查两次（客户端 check + begin），批量备份十几条就是几十次翻页串行叠在前面，
 // 既慢又把「偶发 502 / 限流」的概率放大成整条主题失败。
-// 这里用 mock 上游固定住这些次数：目录索引必须每批只翻一次，上传成功的新文件要
-// 立刻进索引，自定义备份目录必须真的生效，create 撞上「已存在」要能按真实目录救回来。
+// 这里用 mock 上游固定住这些次数：整份清单只翻一次并落进 R2，
+// 冷启动（isolate 换新）不再翻目录，上传成功的新文件要立刻进清单，
+// 自定义备份目录必须真的生效，create 撞上「已存在」要能按真实目录救回来。
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {handle} from '../pages/worker-api.js';
@@ -70,15 +71,25 @@ async function mockFetch(url, options = {}) {
   }
   throw new Error(`未预期的外部请求：${url}`);
 }
+// currentEnv 默认就是同一个 env 对象；测「isolate 被回收」时换成新对象身份，
+// 迫使 Worker 只能从 R2 读清单（WeakMap 里那份按 env 隔离，自然取不到）。
+let currentEnv = env;
 async function call(path, {method = 'GET', body, headers = {}} = {}) {
   const request = new Request(origin + path, {method, headers: {Origin: origin, Authorization: 'Bearer test-token', ...headers}, body});
-  const response = await handle(request, env, mockFetch);
+  const response = await handle(request, currentEnv, mockFetch);
   const text = await response.text();
   let data; try { data = JSON.parse(text); } catch { data = text; }
   return {status: response.status, data, text};
 }
 // 6 片 + 1 字节 → 1 片；为了少打请求，正文按 1 片（4MB 内）上传。
 const CHUNK = 1024 * 1024;
+// 直接改 R2 里那份清单，模拟「时间过去了」和「别的设备只在清单上留了一条」。
+async function rewriteIndex(mutate) {
+  const object = await bucket.get('system/baidu-index-v1.json');
+  const data = JSON.parse(await object.text());
+  mutate(data);
+  await bucket.put('system/baidu-index-v1.json', JSON.stringify(data));
+}
 async function uploadTheme(name, {folder = 'Red-Garden-Backup', expectReused = false} = {}) {
   const payload = Buffer.alloc(CHUNK, 1);
   const blocks = [md5(payload)];
@@ -118,6 +129,14 @@ assert.equal(listCalls.length, pagesAfterBatch, `索引热了以后不应再翻�
 const reusedBefore = precreateCalls;
 await uploadTheme('批量原包-0.red', {expectReused: true});
 assert.equal(precreateCalls, reusedBefore, '命中已有文件时不得再预上传');
+// 客户端的 check 也必须走同一份清单：命中就直接判「已备份」，连预上传都不用。
+const pagesBeforeCheck = listCalls.length;
+const checked = await call('/api/backup/baidu/check', {method: 'POST', headers: {'Content-Type': 'application/json'},
+  body: JSON.stringify({name: '批量原包-0.red', size: CHUNK, folder: 'Red-Garden-Backup'})});
+assert.equal(checked.status, 200, checked.text);
+assert.equal(checked.data.exists, true, `check 应命中清单里的原包：${checked.text}`);
+assert.equal(checked.data.matches, true);
+assert.equal(listCalls.length, pagesBeforeCheck, 'check 命中时不应翻目录');
 
 // 4) 自定义备份目录：体里的 folder 必须真正生效（以前只读头部，自定义目录被忽略）。
 await uploadTheme('自定义目录-1.red', {folder: 'Red-Garden-自建'});
@@ -128,5 +147,49 @@ const recovered = await uploadTheme('响应丢失-1.red');
 assert.equal(recovered.fs_id, 'fs-recovered', `「已存在」应救回已有文件，实际 ${JSON.stringify(recovered)}`);
 
 assert.equal(partCalls >= names.length + 4, true, '分片必须真的走 superfile2');
-console.log(`PASS: 6+3+1+1 条原包上传只翻 ${pagesAfterBatch} 页目录（无缓存时需 ${names.length * 3} 页以上），`
-  + `自定义目录生效、同名复用不重传、create「已存在」按真实目录救回。`);
+
+// 6) 清单真的落进了 R2：两千多个文件的清单必须是一份小 JSON。
+const indexKey = 'system/baidu-index-v1.json';
+const indexObject = await bucket.get(indexKey);
+assert.ok(indexObject, '备份目录清单必须持久化到 R2');
+const indexData = JSON.parse(await indexObject.text());
+const indexEntry = indexData.dirs[FOLDER];
+assert.ok(indexEntry, `清单里必须有 ${FOLDER}`);
+for (const name of names) assert.ok(indexEntry.files[name], `刚上传的 ${name} 必须立刻进清单`);
+assert.equal(Number(indexEntry.files[names[0]].size), CHUNK, '清单条目必须记真实大小');
+assert.ok(indexObject.size < 200 * 1024, `2400 个文件的清单应很小，实际 ${indexObject.size} 字节`);
+
+// 7) isolate 被回收（新 env 对象、同一 R2）：不许再翻目录，直接用清单。
+const pagesBeforeCold = listCalls.length;
+currentEnv = {...env};
+await uploadTheme('冷启动-1.red');
+assert.equal(listCalls.length, pagesBeforeCold, `冷启动后不应再翻目录，实际新增 ${listCalls.length - pagesBeforeCold} 页`);
+
+// 8) 清单过期（超过 6 小时）只重翻一次，之后继续复用。
+await rewriteIndex(data => { data.dirs[FOLDER].refreshed_at = Date.now() - 7 * 60 * 60 * 1000; });
+currentEnv = {...env}; // 再一次冷启动：只能从 R2 读到「过期」的清单
+const pagesBeforeStale = listCalls.length;
+await uploadTheme('过期清单-1.red');
+assert.equal(listCalls.length - pagesBeforeStale, 3, `过期清单只应重翻一次（3 页），实际 ${listCalls.length - pagesBeforeStale} 页`);
+await uploadTheme('过期清单-2.red');
+await uploadTheme('过期清单-3.red');
+assert.equal(listCalls.length - pagesBeforeStale, 3, '重翻之后的主题必须复用新清单，不能再翻页');
+
+// 9) 条目太久没被真实目录确认（超过 7 天）就不许凭它判「已存在」：网盘里那份可能
+//    早被删了，宁可让 precreate 去问百度（同名同内容会秒传，零字节）。
+await rewriteIndex(data => {
+  const entry = data.dirs[FOLDER].files['历史原包-0000.red'];
+  entry.size = CHUNK; // 清单里写着同名同大小，若直接信任就会被判「已备份」
+  entry.at = Date.now() - 8 * 24 * 60 * 60 * 1000;
+  data.dirs[FOLDER].refreshed_at = Date.now(); // 清单本身是新的，只有这一条陈旧
+});
+currentEnv = {...env};
+folderOf(FOLDER).set('历史原包-0000.red', {size: CHUNK, fs_id: 'fs-old-0'});
+const precreateBeforeTrust = precreateCalls;
+const stale = await uploadTheme('历史原包-0000.red');
+assert.equal(precreateCalls, precreateBeforeTrust + 1, '陈旧条目必须让 precreate 去问百度，不能直接判已备份');
+assert.equal(stale.reused, false);
+currentEnv = env;
+console.log(`PASS: 清单落进 R2（${indexObject.size} 字节），6+3+1+1 条原包上传只翻 ${pagesAfterBatch} 页目录`
+  + `（无清单时需 ${names.length * 3} 页以上），冷启动 0 页、过期清单只重翻 3 页，`
+  + `自定义目录生效、同名复用不重传、create「已存在」按真实目录救回、陈旧条目不误判已备份。`);

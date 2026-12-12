@@ -1575,62 +1575,167 @@ async function baiduListPage(dir, start, accessToken, fetchImpl) {
   return baiduResponseJson(await baiduFetch(`${BAIDU_FILE_API}?${query}`, {method: "GET", headers: {"User-Agent": "pan.baidu.com"}}, fetchImpl), "百度目录查询");
 }
 async function baiduPageItems(data) { return Array.isArray(data.list) ? data.list : []; }
-// 目录索引缓存。查重（check / precreate 里的「同名同大小就复用」）和上传前的
-// 冲突判断都要知道目录里有没有同名文件，而 list 接口每页最多 1000 条：库里有
-// 几千个原包时一次「没命中」要翻 2~3 页，每页 200~450ms、响应体几百 KB 还要
-// Worker 解析。批量备份十几个主题时这些查询会串行叠成十几秒，并且每多一次
-// 上游客网调用，就多一次「偶发 502 / 限流把整条主题判失败」的机会。
-// 这里按目录缓存整份索引（isolate 内，2 分钟）：一批主题只翻一次目录；自己上传
-// 成功的新文件会立即写进索引，所以不会因为缓存而看不见自己刚传的东西。
-const BAIDU_INDEX_TTL = 120 * 1000;
-const BAIDU_INDEX_DIRS = 4;
-const baiduFolderIndexCache = new Map();
-async function baiduFolderIndex(dir, accessToken, fetchImpl, {refresh = false} = {}) {
-  const cached = baiduFolderIndexCache.get(dir);
-  if (!refresh && cached && Date.now() - cached.at < BAIDU_INDEX_TTL) return cached;
-  const files = new Map();
+// 备份目录的清单整份存进 R2（system/baidu-index-v1.json），不再只活在 isolate 内存里。
+// 以前索引只是 isolate 内的 2 分钟缓存：isolate 一被回收，新请求就得重新翻 2~3 页；
+// 目录里几千个原包时每页 200~450ms、响应体几百 KB 还要 Worker 解析，逐条主题叠起来
+// 就是十几秒的固定等待，而且每多一次上游调用就多一次「偶发 502 / 限流把整条主题判
+// 失败」的机会。现在整个目录只翻一次就落盘，之后每条原包上传前只比对这一份记录：
+// 命中直接复用（零百度请求），没有就 precreate 上传；上传成功再把新文件追加进去。
+const BAIDU_INDEX_KEY = "system/baidu-index-v1.json";
+const BAIDU_INDEX_SCHEMA = 1;
+// 清单多久重新翻一次。翻页的代价只按这个周期付一次，不是每条主题付一次。
+const BAIDU_INDEX_FRESH_MS = 6 * 60 * 60 * 1000;
+// 条目超过这么久没被真实目录确认过，就不再凭它判「已存在」：宁可让 precreate 去问
+// 百度（同名同内容会秒传、零字节），也不能因为网盘里那份已经被删了而误报备份成功。
+const BAIDU_INDEX_TRUST_MS = 7 * 24 * 60 * 60 * 1000;
+// 单目录条目上限与整份清单体积上限：2400 个原包约 150 KB，离上限还很远；
+// 真超了只丢最旧的条目，后果是最多发一次 precreate，不会误判。
+const BAIDU_INDEX_MAX_FILES = 20000;
+const BAIDU_INDEX_MAX_BYTES = 1200 * 1024;
+// 同一次请求里可能连续查同一个目录（check → begin），两秒内复用刚读到的那份。
+// 用 WeakMap 按 env 隔离，避免测试里不同 env 互相污染。
+const BAIDU_INDEX_MEMO_MS = 2000;
+const baiduIndexMemo = new WeakMap();
+function parseBaiduIndex(text) {
+  const data = {version: BAIDU_INDEX_SCHEMA, dirs: {}};
+  let raw = null;
+  try { raw = JSON.parse(text); } catch { return data; }
+  const dirs = raw?.dirs;
+  if (!dirs || typeof dirs !== "object") return data;
+  for (const [dir, entry] of Object.entries(dirs)) {
+    if (!entry || typeof entry !== "object" || !entry.files || typeof entry.files !== "object") continue;
+    const files = {};
+    for (const [name, item] of Object.entries(entry.files)) {
+      const size = Number(item?.size);
+      if (!name || !Number.isFinite(size)) continue;
+      files[name] = {size, fs_id: String(item.fs_id || ""), at: Number(item.at) || 0};
+    }
+    data.dirs[dir] = {refreshed_at: Number(entry.refreshed_at) || 0, truncated: Boolean(entry.truncated), files};
+  }
+  return data;
+}
+async function loadBaiduIndex(env, {fresh = false} = {}) {
+  const memo = baiduIndexMemo.get(env);
+  if (!fresh && memo && Date.now() - memo.at < BAIDU_INDEX_MEMO_MS) return memo;
+  let data = {version: BAIDU_INDEX_SCHEMA, dirs: {}}, etag = null;
+  try {
+    const object = await env.ASSETS.get(BAIDU_INDEX_KEY);
+    if (object) { etag = object.etag || null; data = parseBaiduIndex(await object.text()); }
+  } catch {}
+  const saved = {at: Date.now(), data, etag};
+  baiduIndexMemo.set(env, saved);
+  return saved;
+}
+function trimBaiduIndex(data) {
+  for (const entry of Object.values(data.dirs)) {
+    const names = Object.keys(entry.files);
+    if (names.length <= BAIDU_INDEX_MAX_FILES) continue;
+    names.sort((a, b) => Number(entry.files[b]?.at || 0) - Number(entry.files[a]?.at || 0));
+    const kept = {};
+    for (const name of names.slice(0, BAIDU_INDEX_MAX_FILES)) kept[name] = entry.files[name];
+    entry.files = kept; entry.truncated = true;
+  }
+  let text = JSON.stringify(data);
+  while (text.length > BAIDU_INDEX_MAX_BYTES) {
+    // 整份过大时一次丢掉最旧的 1/8，比逐条重排快得多。
+    const flat = [];
+    for (const [dir, entry] of Object.entries(data.dirs))
+      for (const [name, item] of Object.entries(entry.files)) flat.push({dir, name, at: Number(item.at) || 0});
+    if (flat.length < 64) break;
+    flat.sort((a, b) => a.at - b.at);
+    for (const item of flat.slice(0, Math.ceil(flat.length / 8))) {
+      delete data.dirs[item.dir].files[item.name];
+      data.dirs[item.dir].truncated = true;
+    }
+    text = JSON.stringify(data);
+  }
+}
+// 清单会有多端同时改（一批主题并发写回、两台设备同时备份）：和共享库索引一样
+// 走 ETag 乐观锁 + 递增退避，撞车就重读再合并，绝不用「先读后盲写」覆盖别人的条目。
+async function saveBaiduIndex(env, change) {
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const memo = await loadBaiduIndex(env, {fresh: attempt > 0});
+    const next = {version: BAIDU_INDEX_SCHEMA, dirs: {}};
+    for (const [dir, entry] of Object.entries(memo.data.dirs)) next.dirs[dir] = entry;
+    if (!change(next)) return memo.data;
+    trimBaiduIndex(next);
+    const saved = await env.ASSETS.put(BAIDU_INDEX_KEY, JSON.stringify(next),
+      {onlyIf: memo.etag ? {etagMatches: memo.etag} : {etagDoesNotMatch: "*"}, httpMetadata: {contentType: "application/json"}});
+    if (saved !== null) { baiduIndexMemo.set(env, {at: Date.now(), data: next, etag: saved?.etag || null}); return next; }
+    await new Promise(resolve => setTimeout(resolve, 15 * (attempt + 1) + Math.floor(Math.random() * 20)));
+  }
+  // 清单写不进去不影响上传本身（下次上传会重新翻一次目录），只是这一批多用点上游调用。
+  return null;
+}
+// 真翻一次目录并把结果落盘。翻页期间刚传进去的文件（at 比这次翻页起点新）会保留，
+// 避免「自己刚传的却看不见」。onItem 供「查看备份清单」顺带复用同一趟翻页。
+async function baiduIndexRefresh(env, dir, accessToken, fetchImpl, {onItem} = {}) {
+  const startedAt = Date.now(), listed = {};
+  let truncated = false, failed = null;
   let start = 0;
-  for (let page = 0; page < 10; page++) {
+  for (let page = 0; page < 20; page++) {
     let data;
     try { data = await baiduListPage(dir, start, accessToken, fetchImpl); }
     catch (error) {
       // 目录还没建（首次备份）时百度回 -9/31066，等价于「目录是空的」。
       if (/-9|31066|31063|不存在/.test(error?.message || "")) break;
-      // 有旧索引时退回旧索引：一次 502 不该把整条原包备份判成失败。
-      if (cached) return cached;
-      throw error;
+      failed = error; break;
     }
     const list = await baiduPageItems(data);
+    if (onItem) for (const item of list) onItem(item);
     for (const item of list) {
       if (!item || Number(item.isdir) !== 0) continue;
       const name = String(item.server_filename || String(item.path || "").split("/").pop() || "");
-      if (name) files.set(name, item);
+      if (name) listed[name] = {size: Number(item.size) || 0, fs_id: String(item.fs_id || ""), at: startedAt};
     }
     if (!list.length || !data?.has_more) break;
+    if (page === 19) truncated = true;
     start += list.length;
   }
-  const entry = {at: Date.now(), files};
-  if (baiduFolderIndexCache.size >= BAIDU_INDEX_DIRS) baiduFolderIndexCache.delete(baiduFolderIndexCache.keys().next().value);
-  baiduFolderIndexCache.set(dir, entry);
-  return entry;
+  // 一页都没读到才算失败；读到一半就用半份清单，但标记 truncated。
+  if (failed && !Object.keys(listed).length) throw failed;
+  if (failed) truncated = true;
+  const saved = await saveBaiduIndex(env, next => {
+    const entry = next.dirs[dir] || {refreshed_at: 0, truncated: false, files: {}};
+    const keep = {};
+    for (const [name, item] of Object.entries(entry.files || {})) if (Number(item.at) > startedAt) keep[name] = item;
+    next.dirs[dir] = {refreshed_at: startedAt, truncated, files: {...keep, ...listed}};
+    return true;
+  });
+  return saved?.dirs?.[dir] || {refreshed_at: startedAt, truncated, files: listed};
 }
-// 上传/创建成功后把自己写进索引，避免同一批里紧接着的重复查询又去翻目录。
-function baiduRememberFile(dir, name, item) {
-  const cached = baiduFolderIndexCache.get(dir);
-  if (!cached || !name) return;
-  const merged = {...(cached.files.get(name) || {}), path: `${dir}/${name}`, server_filename: name, isdir: 0, ...item};
-  cached.files.set(name, merged);
-  cached.at = Date.now();
+// 上传/创建成功后把自己写进清单，紧接着的重复查询不必再回头问百度。
+async function baiduRememberFile(env, dir, name, item) {
+  if (!dir || !name) return;
+  const at = Date.now(), entry = {size: Number(item?.size) || 0, fs_id: String(item?.fs_id || ""), at};
+  await saveBaiduIndex(env, next => {
+    const current = next.dirs[dir] || {refreshed_at: 0, truncated: false, files: {}};
+    next.dirs[dir] = {...current, files: {...current.files, [name]: entry}};
+    return true;
+  });
 }
-async function baiduFindFile(dir, name, accessToken, fetchImpl) {
-  const index = await baiduFolderIndex(dir, accessToken, fetchImpl);
-  return index.files.get(name) || null;
+function baiduIndexEntry(dir, name, found) {
+  return found ? {path: `${dir}/${name}`, server_filename: name, isdir: 0, size: found.size, fs_id: found.fs_id} : null;
 }
-// 「文件已存在」这类冲突必须按真实目录核对：缓存可能是上传之前建的，直接查缓存
+// 查重：只比对 R2 里那份清单。清单过期（或这台 isolate 第一次来）才翻一次目录，
+// 而且只翻一次——之后不论多少条主题都直接用这份记录。
+async function baiduFindFile(env, dir, name, accessToken, fetchImpl) {
+  const memo = await loadBaiduIndex(env);
+  let entry = memo.data.dirs[dir];
+  if (!entry || Date.now() - Number(entry.refreshed_at || 0) > BAIDU_INDEX_FRESH_MS) {
+    try { entry = await baiduIndexRefresh(env, dir, accessToken, fetchImpl); }
+    catch (error) { if (!entry) throw error; }
+  }
+  const found = entry?.files?.[name];
+  if (!found) return null;
+  if (Date.now() - Number(found.at || 0) > BAIDU_INDEX_TRUST_MS) return null;
+  return baiduIndexEntry(dir, name, found);
+}
+// 「文件已存在」这类冲突必须按真实目录核对：清单可能是上传之前翻的，直接查清单
 // 会得到「没有这个文件」，于是把一次本已成功的上传判成失败。
-async function baiduFindFileFresh(dir, name, accessToken, fetchImpl) {
-  const index = await baiduFolderIndex(dir, accessToken, fetchImpl, {refresh: true});
-  return index.files.get(name) || null;
+async function baiduFindFileFresh(env, dir, name, accessToken, fetchImpl) {
+  const entry = await baiduIndexRefresh(env, dir, accessToken, fetchImpl);
+  return baiduIndexEntry(dir, name, entry?.files?.[name]);
 }
 function baiduForm(fields) {
   const body = new URLSearchParams();
@@ -1670,7 +1775,8 @@ async function baiduPrecreateUpload(env, request, {name, size, md5, blocks, fold
   let accessToken = await baiduAccessToken(env, fetchImpl);
   const dir = await baiduRemoteDir(env, request, accessToken, fetchImpl, folder), path = `${dir}/${name}`;
   await baiduEnsureDir(dir, accessToken, fetchImpl);
-  const found = await baiduFindFile(dir, name, accessToken, fetchImpl);
+  // 查重只看 R2 清单：命中说明同名同大小已存在，直接复用，一个百度请求都不发。
+  const found = await baiduFindFile(env, dir, name, accessToken, fetchImpl);
   if (found && Number(found.size) === size) return {reused: true, accessToken, dir, path, item: found};
   const fields = {path, size: String(size), isdir: "0", block_list: JSON.stringify(blocks), rtype: "2",
     autoinit: "1", "content-md5": md5, local_ctime: Math.floor(Date.now() / 1000), local_mtime: Math.floor(Date.now() / 1000)};
@@ -1727,16 +1833,17 @@ async function baiduCreateFile({accessToken, path, size, uploadid, blocks, fetch
 // create 是幂等的（同一 uploadid + rtype=2 不会覆盖同名文件），但「重发一次」可能
 // 收到「文件已存在」：那说明上一次其实建成了、只是响应丢了。这时查一次目录，
 // 大小对得上就当成功，别让用户因为一条丢掉的响应重传几十 MB。
-async function baiduCreateFileIdempotent({accessToken, path, size, uploadid, blocks, fetchImpl}) {
+async function baiduCreateFileIdempotent(env, {accessToken, path, size, uploadid, blocks, fetchImpl}) {
   const dir = path.slice(0, path.lastIndexOf("/")) || "/apps";
   const name = path.split("/").pop() || "";
   try {
     const created = await baiduCreateFile({accessToken, path, size, uploadid, blocks, fetchImpl});
-    if (name) baiduRememberFile(dir, name, {size: Number(size), fs_id: String(created?.fs_id || ""), path: String(created?.path || path), md5: ""});
+    // 新文件立刻进 R2 清单：同批后续的查重和下一台设备都不用再翻目录。
+    await baiduRememberFile(env, dir, name, {size, fs_id: String(created?.fs_id || "")});
     return created;
   } catch (error) {
     if (!/已存在|31061|31062|31358|conflict/i.test(error?.message || "")) throw error;
-    const found = await baiduFindFileFresh(dir, name, accessToken, fetchImpl);
+    const found = await baiduFindFileFresh(env, dir, name, accessToken, fetchImpl);
     if (found && Number(found.size) === Number(size)) return {path: String(found.path || path), fs_id: String(found.fs_id || ""), recovered: true};
     throw error;
   }
@@ -1788,15 +1895,10 @@ async function baiduRoutes(request, env, url, fetchImpl) {
     const dir = await baiduRemoteDir(env, request, accessToken, fetchImpl);
     await baiduEnsureDir(dir, accessToken, fetchImpl);
     const raw = [];
-    let start = 0, truncated = false;
-    for (let page = 0; page < 10; page++) {
-      const data = await baiduListPage(dir, start, accessToken, fetchImpl);
-      const list = await baiduPageItems(data);
-      raw.push(...list);
-      if (!list.length || !data.has_more) break;
-      start += list.length;
-      truncated = page === 9;
-    }
+    // 这一趟翻页顺带把整份目录写进 R2 索引：用户点过一次「查看备份清单」之后，
+    // 同目录的原包上传就完全不用再翻目录了。
+    const listed = await baiduIndexRefresh(env, dir, accessToken, fetchImpl, {onItem: item => raw.push(item)});
+    const truncated = Boolean(listed?.truncated);
     const items = raw.map(item => ({name: String(item.server_filename || String(item.path || "").split("/").pop() || ""),
       type: Number(item.isdir) === 1 ? "folder" : "file", bytes: Number(item.size) || 0,
       fs_id: String(item.fs_id || ""), etag: String(item.md5 || ""),
@@ -1815,7 +1917,7 @@ async function baiduRoutes(request, env, url, fetchImpl) {
     const accessToken = await baiduAccessToken(env, fetchImpl);
     const dir = await baiduRemoteDir(env, request, accessToken, fetchImpl, String(payload?.folder || ""));
     await baiduEnsureDir(dir, accessToken, fetchImpl);
-    const found = await baiduFindFile(dir, name, accessToken, fetchImpl);
+    const found = await baiduFindFile(env, dir, name, accessToken, fetchImpl);
     const expected = Number(payload?.size) || 0;
     return json({ok: true, path: `${dir}/${name}`, exists: Boolean(found),
       matches: Boolean(found && (!expected || Number(found.size) === expected)),
@@ -1864,7 +1966,7 @@ async function baiduRoutes(request, env, url, fetchImpl) {
     if (!size || !uploadid || !remotePath.startsWith("/apps/")) return json({error: "上传会话参数无效"}, 400, request, env);
     if (blocks.length !== Math.max(1, Math.ceil(size / BAIDU_BLOCK_SIZE)) || !blocks.every(item => /^[a-f0-9]{32}$/.test(item))) return json({error: "分片校验值数量不匹配"}, 400, request, env);
     const accessToken = await baiduAccessToken(env, fetchImpl);
-    const created = await baiduCreateFileIdempotent({accessToken, path: remotePath, size, uploadid, blocks, fetchImpl});
+    const created = await baiduCreateFileIdempotent(env, {accessToken, path: remotePath, size, uploadid, blocks, fetchImpl});
     return json({ok: true, provider: "baidu", key: String(created.path || remotePath), path: String(created.path || remotePath),
       fs_id: String(created.fs_id || ""), bytes: size, sha256, reused: false, verified: Boolean(created.fs_id)}, 200, request, env);
   }
@@ -1904,7 +2006,7 @@ async function baiduRoutes(request, env, url, fetchImpl) {
       };
       await Promise.all(Array.from({length: Math.min(4, expectedParts)}, uploadNext));
     }
-    const created = await baiduCreateFileIdempotent({accessToken: prepared.accessToken, path: prepared.path, size, uploadid: prepared.uploadid, blocks: uploadedMd5, fetchImpl});
+    const created = await baiduCreateFileIdempotent(env, {accessToken: prepared.accessToken, path: prepared.path, size, uploadid: prepared.uploadid, blocks: uploadedMd5, fetchImpl});
     return json({ok: true, provider: "baidu", key: String(created.path || prepared.path), path: String(created.path || prepared.path), fs_id: String(created.fs_id || ""), bytes: size, sha256, reused: false, verified: Boolean(created.fs_id)}, 200, request, env);
   }
   if (path === "/api/backup/baidu/result" && method === "POST") {

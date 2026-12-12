@@ -130,12 +130,20 @@ for (const piece of ["async function baiduPrecreateUpload", "async function baid
   "X-Baidu-Uploadid,X-Baidu-Path,X-Baidu-Partseq", "分片超过 4 MB 上限"]) {
   if (!workerApi.includes(piece)) errors.push(`pages/worker-api.js 缺少分片双段直传实现：${piece}`);
 }
-// 目录索引缓存 + 幂等创建：前者把「批量备份时每条主题都翻 3 页目录」压成每批一次，
-// 后者让 create 撞上「文件已存在」时按真实目录核对，而不是把已成功的上传判失败。
-for (const piece of ["const baiduFolderIndexCache = new Map()", "async function baiduFolderIndex(",
-  "async function baiduFindFileFresh(", "async function baiduCreateFileIdempotent(", "function baiduRememberFile(",
-  "const BAIDU_INDEX_TTL = 120 * 1000"]) {
-  if (!workerApi.includes(piece)) errors.push(`pages/worker-api.js 缺少百度目录缓存/幂等创建：${piece}`);
+// 目录清单持久化到 R2 + 幂等创建：整份清单只翻一次就落盘，之后每条主题只比对
+// 这一份记录（冷启动也不用再翻 3 页），后者让 create 撞上「文件已存在」时按真实
+// 目录核对，而不是把已成功的上传判失败。
+for (const piece of ['const BAIDU_INDEX_KEY = "system/baidu-index-v1.json"', "async function baiduIndexRefresh(",
+  "async function saveBaiduIndex(", "async function baiduFindFileFresh(", "async function baiduCreateFileIdempotent(",
+  "async function baiduRememberFile(", "const BAIDU_INDEX_TRUST_MS", "{onlyIf: memo.etag ? {etagMatches: memo.etag}"]) {
+  if (!workerApi.includes(piece)) errors.push(`pages/worker-api.js 缺少百度目录清单持久化/幂等创建：${piece}`);
+}
+// 清单不能退回「每条主题都翻目录」：查重必须只读 R2 清单，命中时零百度请求。
+{
+  const start = workerApi.indexOf("async function baiduFindFile("), end = workerApi.indexOf("async function baiduFindFileFresh(", start);
+  const src = start >= 0 && end > start ? workerApi.slice(start, end) : "";
+  if (!src.includes("loadBaiduIndex(")) errors.push("pages/worker-api.js 的查重没读 R2 清单，批量备份又变成每条主题翻 3 页");
+  if (/baiduListPage\(/.test(src.replace(/baiduIndexRefresh\([^)]*\)/g, ""))) errors.push("pages/worker-api.js 的查重直接翻目录了，应该只比对 R2 清单");
 }
 // 自定义备份目录必须从 JSON 体里读（前端一直发 body.folder），否则设置里的目录被忽略。
 if (!workerApi.includes('folderOverride = ""') || !workerApi.includes("String(payload?.folder")) errors.push("pages/worker-api.js 忽略了前端传来的自定义备份目录");
