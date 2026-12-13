@@ -278,20 +278,26 @@ function utf8Json(bytes, label) {
   } catch { throw new Error(`${label} 不是有效 JSON 对象`); }
 }
 
+const PRIVATE_REPACK_HEADER = {
+  version: 2, resourceType: "themeBundle", payloadType: "directory",
+  containerMode: "reedenPrivate", algorithm: "aes-256-gcm-manifest", assetMode: "plain-sequential",
+};
+// resourceType 之外的字段必须逐个一致；预览只读，resourceType 可以放宽。
+function privateHeaderShapeOk(header) {
+  if (!header || typeof header !== "object" || Array.isArray(header)) return false;
+  const {resourceType, ...rest} = PRIVATE_REPACK_HEADER;
+  return Object.keys(rest).every(key => header[key] === rest[key]);
+}
+function privateRepackHeaderSupported(header) {
+  return privateHeaderShapeOk(header) && header.resourceType === PRIVATE_REPACK_HEADER.resourceType;
+}
 function assertPrivateHeader(header, options = {}) {
-  const expected = {
-    version: 2, resourceType: "themeBundle", payloadType: "directory",
-    containerMode: "reedenPrivate", algorithm: "aes-256-gcm-manifest", assetMode: "plain-sequential",
-  };
   // 预览只读，resourceType 可以是 highlightRule / coverGallery 等：重封仍然只
   // 接受 themeBundle，别为了预览放宽写入侧的校验。
-  const {resourceType, ...rest} = expected;
   const typeOk = options.anyResourceType
     ? typeof header?.resourceType === "string" && header.resourceType.length > 0
-    : header?.resourceType === resourceType;
-  if (!header || typeof header !== "object" || Object.keys(rest).some(key => header[key] !== rest[key]) || !typeOk) {
-    throw new Error("此私有 RED 协议尚未支持重封");
-  }
+    : header?.resourceType === PRIVATE_REPACK_HEADER.resourceType;
+  if (!privateHeaderShapeOk(header) || !typeOk) throw new Error("此私有 RED 协议尚未支持重封");
   if (!Number.isSafeInteger(header.manifestLength) || header.manifestLength < 16 || header.manifestLength > PRIVATE_MAX_MANIFEST) {
     throw new Error("RED v2 加密目录长度无效");
   }
@@ -316,11 +322,19 @@ async function importPrivateKey(env) {
   return crypto.subtle.importKey("raw", keyBytes, {name: "AES-GCM"}, false, ["decrypt", "encrypt"]);
 }
 
-async function decryptPrivateManifest(raw, env, options = {}) {
+// 只读公开头（明文 JSON，≤64 KB）：不解密、不解析清单，CPU 可以忽略。
+// 目录接口先用它判协议形态，再决定要不要往下走，避免把「不支持的变体」
+// 误判成「前缀过长」。
+function privatePublicHeader(raw) {
   if (raw.length < 8 || !PRIVATE_RED_MAGIC.every((value, index) => raw[index] === value)) throw new Error("不是 RED v2 私有主题");
   const headerLength = readU32(raw, 4);
   if (headerLength < 2 || headerLength > 65536 || 8 + headerLength > raw.length) throw new Error("RED v2 公开头长度无效");
-  const header = utf8Json(raw.subarray(8, 8 + headerLength), "RED v2 公开头");
+  return utf8Json(raw.subarray(8, 8 + headerLength), "RED v2 公开头");
+}
+
+async function decryptPrivateManifest(raw, env, options = {}) {
+  const header = privatePublicHeader(raw);
+  const headerLength = readU32(raw, 4);
   assertPrivateHeader(header, options);
   const nonce = base64Bytes(header.manifestNonce, "RED v2 目录随机数");
   if (nonce.length !== 12) throw new Error("RED v2 目录随机数长度无效");
@@ -1110,7 +1124,15 @@ async function privateDirectory(request, env) {
   try { payload = await request.json(); } catch { return json({error: "目录请求不是有效 JSON"}, 400, request, env); }
   try {
     const prefix = base64Bytes(payload?.prefix_base64, "prefix_base64");
-    if (prefix.length > PRIVATE_MAX_MANIFEST + 65536 + 8) return json({error: "加密目录前缀过长"}, 413, request, env);
+    // 顺序很重要：先认公开头，再看长度。图集 / 高亮 / 整包加密的新变体，
+    // manifestLength 常常等于整个包（3 MB 主题就有 3 MB「前缀」），以前先撞
+    // 长度上限回 413，浏览器把它当「解析失败」写进卡片，主题连原包都收不进来。
+    // 不支持的协议本来就有优雅降级路径（保留原包），这里必须回 422 那条。
+    const header = privatePublicHeader(prefix);
+    if (!privateRepackHeaderSupported(header)) return json({error: "此私有 RED 协议尚未支持重封"}, 422, request, env);
+    if (prefix.length > PRIVATE_MAX_MANIFEST + 65536 + 8) {
+      return json({error: "加密目录超过 1 MB 上限，本次保留原包"}, 413, request, env);
+    }
     const {manifest, manifestEnd} = await decryptPrivateManifest(prefix, env);
     if (manifestEnd !== prefix.length) throw new Error("加密目录前缀长度与清单不一致");
     const entries = manifest.entries.map(entry => ({path: entry.path, offset: entry.offset, length: entry.length, sha256: entry.sha256}));

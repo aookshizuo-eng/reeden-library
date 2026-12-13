@@ -1086,13 +1086,23 @@ function redAssetCategory(info) {
   if (kind === "reader") return "阅读主题";
   return "";
 }
-function privatePrefix(raw) {
+function privateHeader(raw) {
   if (raw.length < 12 || raw[0] !== 82 || raw[1] !== 69 || raw[2] !== 68 || raw[3] !== 16) throw new Error("不是 RED v2 加密主题");
   const headerLength = new DataView(raw.buffer, raw.byteOffset, raw.byteLength).getUint32(4, false);
   if (headerLength < 2 || headerLength > 65536 || 8 + headerLength > raw.length) throw new Error("RED v2 文件头无效");
-  const header = JSON.parse(new TextDecoder().decode(raw.subarray(8, 8 + headerLength)));
-  const prefixLength = 8 + headerLength + Number(header.manifestLength);
-  if (!Number.isSafeInteger(prefixLength) || prefixLength > raw.length) throw new Error("RED v2 加密目录长度无效");
+  let header;
+  try { header = JSON.parse(new TextDecoder().decode(raw.subarray(8, 8 + headerLength))); } catch { throw new Error("RED v2 文件头无效"); }
+  if (!header || typeof header !== "object" || Array.isArray(header)) throw new Error("RED v2 文件头无效");
+  return header;
+}
+function privatePrefix(raw) {
+  const header = privateHeader(raw);
+  const headerLength = new DataView(raw.buffer, raw.byteOffset, raw.byteLength).getUint32(4, false);
+  const manifestLength = Number(header.manifestLength);
+  const prefixLength = 8 + headerLength + manifestLength;
+  // 前缀至少要盖住公开头本身：manifestLength 缺失或为负数时不能退化成「前缀 = 头」，
+  // 否则会把整包当成没有资源的空目录。
+  if (!Number.isSafeInteger(manifestLength) || manifestLength < 0 || !Number.isSafeInteger(prefixLength) || prefixLength < 8 + headerLength || prefixLength > raw.length) throw new Error("RED v2 加密目录长度无效");
   return raw.subarray(0, prefixLength);
 }
 function indexOfBytes(haystack, needle, from = 0) {
@@ -1185,7 +1195,11 @@ async function privateDirectory(prefix) {  const response = await transferFetch(
   if (response.status === 404) return null; // older Worker: use the whole-package fallback
   const text = await response.text();
   let data = {}; try { data = text ? JSON.parse(text) : {}; } catch {}
-  if (!response.ok) throw new Error(`加密目录解析失败（${response.status}）：${data.error || text.slice(0, 160)}`);
+  if (!response.ok) {
+    const error = new Error(`加密目录解析失败（${response.status}）：${data.error || text.slice(0, 160)}`);
+    error.status = response.status;
+    throw error;
+  }
   return data;
 }
 async function privateSeal(prefix, replacements, configs) {
@@ -1379,6 +1393,15 @@ async function mapLargePrivateConfigs(entries, slice, replacements, codec) {
   return result;
 }
 async function compressPrivateRedViaWorker(raw, codec, options = {}) {
+  // 图集 / 高亮 / 整包加密的新变体公开头和重封协议不同，Worker 只会回「尚未
+  // 支持重封」。以前照样先把加密目录发过去：这类包的 manifestLength 常常等于
+  // 整个文件长度（3 MB 主题就是 3 MB 前缀），目录接口先撞长度上限回 413，
+  // 卡片上直接写一条「加密目录解析失败（413）」，主题连原包都进不了库。
+  // 浏览器按公开头就能判断支不支持，不支持就别发请求，直接走保留原包。
+  const header = privateHeader(raw);
+  if (!privateHeaderRepackSupported(header)) {
+    return privateSkippedResult(raw, [{path: "", used: false, reason: "此私有 RED 协议暂不支持压缩，保留原包并保存预览"}]);
+  }
   const prefix = privatePrefix(raw);
   let directory;
   try {
@@ -1388,6 +1411,11 @@ async function compressPrivateRedViaWorker(raw, codec, options = {}) {
     // 浏览器已经能读出图片和预览，这里保留原包入库，用户仍可收录与查看。
     if (String(error?.message || "").includes("此私有 RED 协议尚未支持重封")) {
       return privateSkippedResult(raw, [{path: "", used: false, reason: "此私有 RED 协议暂不支持压缩，保留原包并保存预览"}]);
+    }
+    // 413 只说明这份加密目录超过 Worker 的 1 MB 处理上限，压缩做不了，但主题
+    // 本身没问题：保原包入库，别让一张大主题把整批导入拖成失败。
+    if (error?.status === 413) {
+      return privateSkippedResult(raw, [{path: "", used: false, reason: "加密目录超过处理上限，本次保留原包"}]);
     }
     throw error;
   }
@@ -5194,17 +5222,21 @@ function renderReview() {
     const preview = preferredPreview(item.preview_urls?.light, item.preview_urls?.dark);
     const duplicateThumbs = duplicate ? item.duplicates.map(candidate => `<div class="thumb-label">${previewImage(candidate.preview_light_url || candidate.preview_dark_url, `已有主题 ${candidate.name} · ${previewKind(candidate.preview_details)}`, "thumb", candidate.preview_details)}<span>${escapeHtml(candidate.name)}</span></div>`).join("") : "";
     const privateRebuildable = info.container_format === "red_private_v2" && privateHeaderRepackSupported(item.inspection?.header);
+    // 私有 v2 但不认识的公开头（图集 / 高亮 / 整包加密的新变体）只能原样入库，
+    // 按钮文案也得跟着说实话：以前写「确认并压缩保存」，点下去却只能保原包，
+    // 或者干脆撞 413 报错。
+    const privateUnsupported = info.container_format === "red_private_v2" && !privateRebuildable;
     const redAsset = info.red_asset || "";
     const privateNote = redAsset
       ? `<p class="review-meta">${redAsset}包：收录进收藏库「${redAsset}」分类，保留原文件并保存浏览器生成的预览，不当作阅读主题压缩。</p>`
       : info.container_format === "red_private_v2"
       ? (!privateRebuildable
-        ? `<p class="review-meta">私有 RED 包：当前协议暂不支持压缩重封，将保留原包并保存浏览器生成的预览，可正常收录。</p>`
+        ? `<p class="review-meta">私有 RED 包：这一版封装暂不支持压缩重封，会原样保留入库，可正常收藏与下载${preview.url ? "并保存浏览器生成的预览" : "；暂时画不出预览"}。</p>`
         : browserPrivateCompressionEnabled()
           ? `<p class="review-meta">加密主题：图片会在当前设备压缩，再由同步 Worker 认证清单、更新资源哈希并重新封包。</p>`
           : `<p class="review-meta">加密主题：先在「设置」填好同步 API 地址与 Token，图片就会在当前设备压缩，再由 Worker 认证清单、更新资源哈希并重新封包；未配置时只保存原包。</p>`)
       : info.container_format === "red_v1_gzip" ? '<p class="review-meta">阅读主题：保留原始 gzip 封装，不转换为 ZIP。</p>' : "";
-    return `<article class="review-card" data-review-id="${escapeHtml(item.staging_id)}"><div class="review-top"><div><label class="item-heading">${selectInput("review", item.staging_id, `待确认主题 ${info.name || info.source_name}`)}<span class="review-title">${escapeHtml(info.name || info.source_name)}</span></label><div class="review-meta">${escapeHtml(info.author || "作者未记录")} · ${formatBytes(info.bytes)} · ${escapeHtml(info.source_name)}</div></div><span class="badge ${duplicate ? "" : "is-good"}">${duplicate ? (item.duplicateKind==="exact"?"内容完全相同":`疑似重复 ${item.duplicates.length}`) : "未发现同名作者"}</span></div>${privateNote}${duplicate ? `<div class="duplicate-note">${item.duplicateKind==="exact"?"SHA-256 相同，可移除重复导入项。":"库中或本批有同名作者主题，可能为不同版本，请核对。"}</div><div class="duplicate-thumbs">${duplicateThumbs}</div>` : ""}<div class="duplicate-thumbs"><div class="thumb-label">${previewImage(preview.url, `待审核主题${preview.label} · ${previewKind(info.preview_details)}`, "thumb", info.preview_details)}<span>新主题 · ${preview.label}</span><span>${escapeHtml(previewKind(info.preview_details))} · 点击放大</span></div></div>${item.commitError ? `<p class="inline-error">${escapeHtml(item.commitError)}</p>` : ""}<div class="review-actions"><button class="primary-button commit-theme" data-id="${escapeHtml(item.staging_id)}">${redAsset ? "确认并收录到收藏库" : info.container_format === "red_v1_gzip" ? "确认并保存阅读主题" : privateTheme ? "确认并保存原包（配好同步后可压缩）" : "确认并压缩保存"}${autoSyncEnabled() ? "并后台同步" : "（后台处理）"}</button><button class="secondary-button discard-review" data-id="${escapeHtml(item.staging_id)}">暂不处理</button></div></article>`;
+    return `<article class="review-card" data-review-id="${escapeHtml(item.staging_id)}"><div class="review-top"><div><label class="item-heading">${selectInput("review", item.staging_id, `待确认主题 ${info.name || info.source_name}`)}<span class="review-title">${escapeHtml(info.name || info.source_name)}</span></label><div class="review-meta">${escapeHtml(info.author || "作者未记录")} · ${formatBytes(info.bytes)} · ${escapeHtml(info.source_name)}</div></div><span class="badge ${duplicate ? "" : "is-good"}">${duplicate ? (item.duplicateKind==="exact"?"内容完全相同":`疑似重复 ${item.duplicates.length}`) : "未发现同名作者"}</span></div>${privateNote}${duplicate ? `<div class="duplicate-note">${item.duplicateKind==="exact"?"SHA-256 相同，可移除重复导入项。":"库中或本批有同名作者主题，可能为不同版本，请核对。"}</div><div class="duplicate-thumbs">${duplicateThumbs}</div>` : ""}<div class="duplicate-thumbs"><div class="thumb-label">${previewImage(preview.url, `待审核主题${preview.label} · ${previewKind(info.preview_details)}`, "thumb", info.preview_details)}<span>新主题 · ${preview.label}</span><span>${escapeHtml(previewKind(info.preview_details))} · 点击放大</span></div></div>${item.commitError ? `<p class="inline-error">${escapeHtml(item.commitError)}</p>` : ""}<div class="review-actions"><button class="primary-button commit-theme" data-id="${escapeHtml(item.staging_id)}">${redAsset ? "确认并收录到收藏库" : info.container_format === "red_v1_gzip" ? "确认并保存阅读主题" : privateUnsupported ? "确认并原样保存" : privateTheme ? "确认并保存原包（配好同步后可压缩）" : "确认并压缩保存"}${autoSyncEnabled() ? "并后台同步" : "（后台处理）"}</button><button class="secondary-button discard-review" data-id="${escapeHtml(item.staging_id)}">暂不处理</button></div></article>`;
   }).join("");
   $$(".commit-theme").forEach(button => button.addEventListener("click", () => commitTheme(button.dataset.id)));
   $$(".discard-review").forEach(button => button.addEventListener("click", () => discardReview(button.dataset.id)));
@@ -6077,7 +6109,11 @@ async function analyzeFiles(files) {
         const tone = entries.previewTone || null;
         const toneCategories = themeToneCategories(tone, previewDetails);
         const autoCategory = toneCategories[0] || "";
-        const info = { ...identity, source_name: file.name, bytes: raw.length, container_format: inspection.format, compression_supported: inspection.compressionSupported !== false, preview_details: previewDetails, preview_tone: tone, auto_category: autoCategory, auto_categories: toneCategories, red_asset: redAssetCategory({header: inspection?.header, container_format: inspection.format, source_name: file.name, entries}) };
+        // 私有 v2 但公开头不认识：压缩永远做不了，入库就只能是原包。这里就把状态
+        // 记成「不支持压缩」，列表/估算/文案才不会继续承诺一个做不到的压缩。
+        const compressionSupported = inspection.compressionSupported !== false
+          && !(inspection.format === "red_private_v2" && !privateHeaderRepackSupported(inspection?.header));
+        const info = { ...identity, source_name: file.name, bytes: raw.length, container_format: inspection.format, compression_supported: compressionSupported, preview_details: previewDetails, preview_tone: tone, auto_category: autoCategory, auto_categories: toneCategories, red_asset: redAssetCategory({header: inspection?.header, container_format: inspection.format, source_name: file.name, entries}) };
         const duplicateRecords = browserDuplicateCandidates(identity.name, identity.author);
         return { staging_id: `browser-${uid()}`, file, original_sha256:originalSha, preview_blob:previewBlob, inspection, info, duplicates: duplicateRecords.map(record => ({ ...record })), preview_urls: { light: previewUrl, dark: "" } };
       };

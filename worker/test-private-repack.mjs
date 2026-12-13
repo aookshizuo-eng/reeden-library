@@ -273,4 +273,39 @@ assert.equal(badMapped.status, 422);
   assert.equal(Buffer.from(mappedBigTheme).toString(), JSON.stringify({name: "Big", light: {backgroundImage: "assets/image.img", backgroundHash: `${newSha}.img`}}), "小配置仍需按替换规则改写引用");
 }
 
+// 回归：公开头不认识的新变体（资源区也加密，manifestLength 约等于整包长度）
+// 以前先撞 1 MB 长度上限，目录接口回 413「加密目录前缀过长」，浏览器把它当硬
+// 失败写进卡片，主题连原包都进不了库。现在必须先认头再判长度：回 422，
+// 浏览器据此保留原包入库。
+{
+  const variantNonce = crypto.getRandomValues(new Uint8Array(12));
+  const variantHeaderBytes = encoder.encode(JSON.stringify({
+    version: 2, resourceType: "themeBundle", payloadType: "directory-encrypted", containerMode: "reedenPrivate",
+    algorithm: "aes-256-gcm-manifest", assetMode: "aes-sequential",
+    manifestNonce: Buffer.from(variantNonce).toString("base64"), manifestLength: 1.5 * 1024 * 1024,
+  }));
+  const variantPrefix = new Uint8Array(8 + variantHeaderBytes.length + Math.round(1.5 * 1024 * 1024));
+  variantPrefix.set([0x52, 0x45, 0x44, 0x10], 0);
+  new DataView(variantPrefix.buffer).setUint32(4, variantHeaderBytes.length, false);
+  variantPrefix.set(variantHeaderBytes, 8);
+  const variantResponse = await handle(new Request("https://worker.example/api/private/directory", {method: "POST", headers: headers(), body: JSON.stringify({prefix_base64: toBase64(variantPrefix)})}), env);
+  const variantBody = await variantResponse.json();
+  assert.equal(variantResponse.status, 422, `不支持的变体必须是 422（浏览器保留原包），实际 ${variantResponse.status}：${JSON.stringify(variantBody)}`);
+  assert.match(variantBody.error, /尚未支持重封/);
+
+  // 支持的头 + 超长目录：这才是真正该回 413 的情况，且文案要说清是「上限」，
+  // 不是「解析失败」。浏览器收到 413 会保留原包，不再整张卡片报错。
+  const oversizeHeaderBytes = encoder.encode(JSON.stringify({
+    ...header, manifestNonce: Buffer.from(variantNonce).toString("base64"), manifestLength: 1.4 * 1024 * 1024,
+  }));
+  const oversizePrefix = new Uint8Array(8 + oversizeHeaderBytes.length + Math.round(1.4 * 1024 * 1024));
+  oversizePrefix.set([0x52, 0x45, 0x44, 0x10], 0);
+  new DataView(oversizePrefix.buffer).setUint32(4, oversizeHeaderBytes.length, false);
+  oversizePrefix.set(oversizeHeaderBytes, 8);
+  const oversizeResponse = await handle(new Request("https://worker.example/api/private/directory", {method: "POST", headers: headers(), body: JSON.stringify({prefix_base64: toBase64(oversizePrefix)})}), env);
+  const oversizeBody = await oversizeResponse.json();
+  assert.equal(oversizeResponse.status, 413);
+  assert.match(oversizeBody.error, /1 MB 上限/);
+}
+
 console.log("private repack worker tests passed");
