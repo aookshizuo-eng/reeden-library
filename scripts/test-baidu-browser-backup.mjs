@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto';
 // 浏览器端到端：导入 .red 时原包走百度链路，123 接口零调用，结果写回共享库。
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
@@ -68,14 +69,14 @@ await p.route('**/api/backup/baidu/part**', async route => {
   assert.ok(decodeURIComponent(headers['x-baidu-path']).startsWith('/apps/'), '分片路径必须是网盘应用目录');
   const size = Buffer.from(route.request().postDataBuffer() || []).length;
   assert.ok(size > 0 && size <= 4 * 1024 * 1024, '单片不得超过 4MB');
-  return route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({ok: true, partseq: Number(headers['x-baidu-partseq']), bytes: size, md5: 'b'.repeat(32)})});
+  return route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({ok: true, partseq: Number(headers['x-baidu-partseq']), bytes: size, md5: createHash('md5').update(route.request().postDataBuffer()).digest('hex')})});
 });
 await p.route('**/api/backup/baidu/finish', async route => {
   const body = JSON.parse(route.request().postData() || '{}');
   calls.push('finish:' + body.uploadid);
   assert.equal(body.uploadid, 'up-test', 'finish 必须复用同一个 uploadid');
   assert.equal(body.blocks.length, beginBody.blocks.length, 'finish 的分片数与 begin 一致');
-  return route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({ok: true, provider: 'baidu', key: '/apps/RedGarden/Red-Garden-Backup/test.red', path: '/apps/RedGarden/Red-Garden-Backup/test.red', fs_id: 'fs-test', bytes: body.size, verified: true})});
+  return route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({ok: true, provider: 'baidu', key: '/apps/RedGarden/Red-Garden-Backup/test.red', path: '/apps/RedGarden/Red-Garden-Backup/test.red', fs_id: 'fs-test', bytes: body.size, sha256: body.sha256, verified: true})});
 });
 await p.route('**/api/backup/baidu/upload', async route => {
   calls.push('upload:' + route.request().headers()['x-baidu-filename']);

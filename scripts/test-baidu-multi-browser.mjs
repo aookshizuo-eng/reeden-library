@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto';
 // 浏览器端到端：一次性导入多个 .red 主题包，勾选原包备份，验证每个主题的原包
 // 都走百度链路、结果写回 original_baidu、没有落到「未备份」。
 // 复现用户场景「多个主题备份原包」+「上传到最后一个莫名失败」。
@@ -41,6 +42,8 @@ await context.addInitScript(() => {
   localStorage.setItem('reeden-backup-123-enabled', 'on');
 });
 const p = await context.newPage(); p.on('pageerror', e => errors.push(e.message));
+const pauseCase=process.argv.includes('--pause');
+let hold=pauseCase;
 const uploads = [], checks = [], begins = [], recordWrites = [];
 // 流水线验收：记录「原包开始上传」和「主题记录写入 R2」的先后。旧实现是整批记录
 // 全部写完才发第一个 begin；流水线要求首条主题一入库就开传，两者必须交错。
@@ -54,6 +57,7 @@ await p.route('**/api/backup/baidu/check', route => { checks.push(1); return rou
 // 分片双段直传：begin 决定 uploadid 与片数，part 逐片上传，finish 建文件。
 await p.route('**/api/backup/baidu/begin', route => {
   const body = JSON.parse(route.request().postData() || '{}'), name = String(body.name || '');
+  if(hold)return; // keep both active backup slots occupied until the user pauses
   begins.push(Date.now());
   uploads.push(name);
   assert.equal(body.md5?.length, 32, 'begin 必须带原包 MD5');
@@ -66,12 +70,12 @@ await p.route('**/api/backup/baidu/part**', route => {
   const partName = decodeURIComponent(headers['x-baidu-filename'] || '');
   assert.equal(decodeURIComponent(headers['x-baidu-uploadid'] || ''), 'up-' + partName, '分片必须复用 begin 的 uploadid');
   assert.ok(decodeURIComponent(headers['x-baidu-path'] || '').startsWith('/apps/'), '分片路径必须是网盘应用目录');
-  return route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({ok: true, partseq: Number(headers['x-baidu-partseq']), bytes: Buffer.from(route.request().postDataBuffer() || []).length, md5: 'c'.repeat(32)})});
+  return route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({ok: true, partseq: Number(headers['x-baidu-partseq']), bytes: Buffer.from(route.request().postDataBuffer() || []).length, md5: createHash('md5').update(route.request().postDataBuffer()).digest('hex')})});
 });
 await p.route('**/api/backup/baidu/finish', route => {
   const body = JSON.parse(route.request().postData() || '{}'), name = String(body.name || '');
   // 让建文件带轻微延迟，制造多个主题写回的并发窗口。
-  return new Promise(resolve => setTimeout(() => resolve(route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({ok: true, provider: 'baidu', key: '/apps/RedGarden/Red-Garden-Backup/' + name, path: '/apps/RedGarden/Red-Garden-Backup/' + name, fs_id: 'fs-' + name, bytes: Number(body.size), verified: true})})), 30));
+  return new Promise(resolve => setTimeout(() => resolve(route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({ok: true, provider: 'baidu', key: '/apps/RedGarden/Red-Garden-Backup/' + name, path: '/apps/RedGarden/Red-Garden-Backup/' + name, fs_id: 'fs-' + name, bytes: Number(body.size), sha256: body.sha256, verified: true})})), 30));
 });
 await p.route('**/api/backup/baidu/upload', route => {
   uploads.push('整包上传:' + route.request().headers()['x-baidu-filename']);
@@ -87,6 +91,13 @@ try {
   await p.locator('#unifiedInput').setInputFiles(await Promise.all(names.map(make)));
   await p.waitForFunction(n => document.querySelectorAll('#reviewList .review-card').length === n, names.length, {timeout: 60000});
   await p.locator('#commitSelectedThemes').click();
+  if(pauseCase){
+    await p.waitForFunction(()=>document.querySelector('#reviewList .review-card')===null&&!document.querySelector('#pauseTransfer').hidden,null,{timeout:15000});
+    await p.locator('#pauseTransfer').click();
+    await p.locator('#retryImportBackups').waitFor({state:'visible',timeout:5000});
+    hold=false;
+    await p.locator('#retryImportBackups').click();
+  }
   await p.waitForFunction(() => /本次 \d+ 个原包已备份/.test(document.querySelector('#pan123BackupStatus')?.textContent || ''), {}, {timeout: 60000}).catch(async () => {
     const diag = await p.evaluate(() => ({status: document.querySelector('#pan123BackupStatus')?.textContent || '', stage: document.querySelector('#transferProgressStage')?.textContent || ''}));
     console.log('DIAG', JSON.stringify({diag, uploads, checks, errors})); throw new Error('未等待到多主题百度备份完成');
@@ -106,10 +117,12 @@ try {
   // 流水线：第一个原包必须在最后一条主题记录写进 R2 之前就开始上传。
   assert.equal(recordWrites.length >= names.length, true, `每个主题都应写入一条记录，实际 ${recordWrites.length}`);
   assert.equal(begins.length, names.length, `应有 ${names.length} 次 begin，实际 ${begins.length}`);
-  assert.ok(Math.min(...begins) < Math.max(...recordWrites),
+  assert.equal(checks.length,0,'begin 应同时查重');
+  if(!pauseCase)assert.ok(Math.min(...begins) < Math.max(...recordWrites),
     `原包备份没有和 R2 入库并行：首个原包开始上传 ${Math.min(...begins)}，最后一条记录写入 ${Math.max(...recordWrites)}`);
   assert.deepEqual(errors, [], '页面不应有运行时错误');
-  console.log(`PASS: ${names.length} 个主题一次性导入，原包边入库边上传百度（最早 begin 早于最后一条 R2 记录），全部写回 original_baidu，无遗漏、无错误。`);
+  if(pauseCase)console.log('PASS: 两项在传、两项等待时暂停并从导入页重试，四条全部恢复且各写一次。');
+  else console.log(`PASS: ${names.length} 个主题一次性导入，原包边入库边上传百度（最早 begin 早于最后一条 R2 记录），全部写回 original_baidu，无遗漏、无错误。`);
 } finally {
   await browser.close(); server.close();
 }

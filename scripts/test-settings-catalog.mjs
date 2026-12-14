@@ -55,6 +55,13 @@ try{
     assert.equal(await p.locator('#settingsBaiduToggleRow').isVisible(),true,'baidu backup switch must be visible');
     await p.evaluate(()=>{const el=document.querySelector('#backupTo123');if(!el.checked)el.click();});
     assert.equal(await p.locator('#backupTo123').isChecked(),true);
+    const toggle=p.locator('#settingsBackupBaiduEnabled');
+    assert.equal(await toggle.isChecked(),true);
+    await toggle.click();
+    assert.equal(await toggle.isChecked(),false);
+    assert.equal(await p.locator('#backupTo123').isChecked(),false);
+    await toggle.click();
+    assert.equal(await p.locator('#backupTo123').isChecked(),true);
     console.log('PASS: one explicit connection save; 123 backup panel hidden; baidu backup switch visible.');
 
     // Real encryption, device links, wrong-password protection, and import on a fresh device.

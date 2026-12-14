@@ -41,7 +41,7 @@ async function mockFetch(url, options = {}) {
       listCalls.push({dir, start});
       if (dir === '/apps') return json({errno: 0, list: [{path: '/apps/RedGarden', server_filename: 'RedGarden', isdir: 1}], has_more: 0});
       const entries = [...folderOf(dir).entries()];
-      const page = entries.slice(start, start + 1000).map(([name, item]) => ({path: `${dir}/${name}`, server_filename: name, isdir: 0, size: item.size, fs_id: item.fs_id, md5: ''}));
+      const page = entries.slice(start, start + 1000).map(([name, item]) => ({path: `${dir}/${name}`, server_filename: name, isdir: 0, size: item.size, fs_id: item.fs_id, md5: item.md5 || ''}));
       return json({errno: 0, list: page, has_more: start + 1000 < entries.length ? 1 : 0});
     }
     if (method === 'precreate') {
@@ -54,8 +54,8 @@ async function mockFetch(url, options = {}) {
       const path = String(form.path || ''), size = Number(form.size);
       if (failNextCreateAsExists) {
         failNextCreateAsExists = false;
-        // 模拟「上一次 create 其实成功了、响应丢了」：目录里已经有同名同大小的文件。
-        folderOf(path.slice(0, path.lastIndexOf('/'))).set(path.split('/').pop(), {size, fs_id: 'fs-recovered'});
+        // 目录的摘要与原文件一致才可救回，缺少摘要的反例见 test-baidu-integrity。
+        folderOf(path.slice(0, path.lastIndexOf('/'))).set(path.split('/').pop(), {size, fs_id: 'fs-recovered', md5: JSON.parse(form.block_list)[0]});
         return json({errno: 31061, error_msg: '文件已存在'});
       }
       const dir = path.slice(0, path.lastIndexOf('/')), name = path.split('/').pop();
@@ -142,7 +142,7 @@ assert.equal(listCalls.length, pagesBeforeCheck, 'check 命中时不应翻目录
 // 4) 自定义备份目录：体里的 folder 必须真正生效（以前只读头部，自定义目录被忽略）。
 await uploadTheme('自定义目录-1.red', {folder: 'Red-Garden-自建'});
 
-// 5) create 撞上「文件已存在」：查真实目录按大小确认，当作成功救回来。
+// 5) create 撞上「文件已存在」：查真实目录按大小及摘要确认，当作成功救回来。
 failNextCreateAsExists = true;
 const recovered = await uploadTheme('响应丢失-1.red');
 assert.equal(recovered.fs_id, 'fs-recovered', `「已存在」应救回已有文件，实际 ${JSON.stringify(recovered)}`);

@@ -27,7 +27,6 @@ echo "2/6 aapt2 link (assets from dist/)"
   -o "$OUT/base.apk" \
   -I "$PLATFORM" \
   --manifest "$SRC/AndroidManifest.xml" \
-  -A "$SITE" \
   --java "$OUT/gen" \
   --min-sdk-version 23 \
   --target-sdk-version 35 \
@@ -49,10 +48,12 @@ CLASS_COUNT=$(find "$OUT/classes" -name "*.class" | wc -l)
 find "$OUT/classes" -name "*.class" > "$OUT/classes.txt"
 "$BT/d8.bat" --lib "$PLATFORM" --min-api 23 --release --output "$OUT/dex" @"$OUT/classes.txt" > /dev/null
 
-echo "5/6 add classes.dex"
+echo "5/6 add classes.dex and web assets"
+# Windows aapt2 can write backslashes in nested asset names. jar uses ZIP paths.
+cp -R "$SITE" "$OUT/assets"
 cp "$OUT/base.apk" "$OUT/unsigned.apk"
 cd "$OUT"
-"$JDK/bin/jar.exe" uf unsigned.apk -C "$OUT/dex" classes.dex
+"$JDK/bin/jar.exe" uf unsigned.apk -C "$OUT/dex" classes.dex -C "$OUT" assets
 
 echo "6/6 zipalign + sign"
 "$BT/zipalign.exe" -f -p 4 unsigned.apk aligned.apk

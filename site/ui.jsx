@@ -1,7 +1,7 @@
 import {cva} from "class-variance-authority";
 import {clsx} from "clsx";
 import {twMerge} from "tailwind-merge";
-import {Search, X, RefreshCw} from "lucide-react";
+import {Search, X, Clock3, RefreshCw, LayoutGrid, List} from "lucide-react";
 
 const cn = (...classes) => twMerge(clsx(classes));
 const buttonVariants = cva("inline-flex shrink-0 cursor-pointer items-center justify-center gap-2 whitespace-nowrap rounded-md border border-transparent text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] disabled:pointer-events-none disabled:opacity-50", {
@@ -36,14 +36,21 @@ export function LibrarySearch({id, label, placeholder}) {
 
 export function LibraryTools({kind, refreshId, children}) {
   return <div className="library-tools">
-    {children}
-    <label className="check-label recent-only"><input type="checkbox" data-recent-only={kind} />最近 24 小时入库</label>
-    <select className="catalog-select" data-library-sort={kind} aria-label="排序方式" defaultValue="added">
-      <option value="added">最新入库</option><option value="oldest">最早入库</option><option value="recent">最近修改</option><option value="name">按名称</option><option value="size">按大小</option>
-    </select>
-    <div className="density-toggle" id={`${kind}Density`} role="group" aria-label="排列方式"><button type="button" className="density-option is-active" data-catalog-density={kind} data-density="grid" aria-pressed="true">网格</button><button type="button" className="density-option" data-catalog-density={kind} data-density="list" aria-pressed="false">列表</button></div>
-    <Button id={`toggle${kind[0].toUpperCase()+kind.slice(1)}Selection`} data-catalog-selection={kind} variant="outline" aria-pressed="false">多选</Button>
-    <Button id={refreshId} variant="outline" size="icon" aria-label="刷新资源库" title="刷新资源库"><RefreshCw size={16} aria-hidden="true" /></Button>
+    <div className="library-filters">
+      {children}
+      <label className="check-label recent-only" title="只显示最近 24 小时入库的资源"><input type="checkbox" data-recent-only={kind} /><Clock3 size={15} aria-hidden="true"/>近 24 小时</label>
+    </div>
+    <div className="library-actions">
+      <select className="catalog-select" data-library-sort={kind} aria-label="排序方式" defaultValue="added">
+        <option value="added">最新入库</option><option value="oldest">最早入库</option><option value="recent">最近修改</option><option value="name">按名称</option><option value="size">按大小</option>
+      </select>
+      <div className="density-toggle" id={`${kind}Density`} role="group" aria-label="排列方式">
+        <button type="button" className="density-option is-active" data-catalog-density={kind} data-density="grid" aria-pressed="true" aria-label="网格" title="网格"><LayoutGrid size={16} aria-hidden="true" /></button>
+        <button type="button" className="density-option" data-catalog-density={kind} data-density="list" aria-pressed="false" aria-label="列表" title="列表"><List size={17} aria-hidden="true" /></button>
+      </div>
+      <Button id={`toggle${kind[0].toUpperCase()+kind.slice(1)}Selection`} data-catalog-selection={kind} variant="outline" aria-pressed="false">多选</Button>
+      <Button id={refreshId} variant="ghost" size="icon" aria-label="刷新资源库" title="刷新资源库"><RefreshCw size={16} aria-hidden="true" /></Button>
+    </div>
   </div>;
 }
 
@@ -68,6 +75,6 @@ export function LibraryBulk({kind}) {
     {kind==='theme'&&<Button variant="outline" id="bulkBackup123Theme" disabled>补备份（0）</Button>}
     {kind==='theme'&&<Button variant="outline" id="bulkReselectTheme" disabled>补选原文件（0）</Button>}
     <Button variant="outline" data-bulk-tags={kind}>批量标签</Button><Button variant="destructive" id={`deleteSelected${capital}`} disabled>删除所选</Button><Button variant="ghost" data-clear-selection={kind} hidden>清空已选</Button>
-    <span className="catalog-selection-hint" id={`${kind}SelectionHint`} role="status" hidden>点击卡片选择，点右上角查看详情。</span><span className="bulk-status" id={`${kind}BatchStatus`} role="status"></span>
+    <span className="catalog-selection-hint" id={`${kind}SelectionHint`} role="status" hidden>点击卡片可选中或取消。</span><span className="bulk-status" id={`${kind}BatchStatus`} role="status"></span>
   </div>;
 }

@@ -54,15 +54,20 @@
   function rotl(value, amount) { return (value << amount) | (value >>> (32 - amount)); }
   function md5Hex(value) {
     const input = bytesOf(value), bitLength = input.length * 8;
-    const paddedLength = ((input.length + 9 + 63) >> 6) << 6;
-    const data = new Uint8Array(paddedLength); data.set(input); data[input.length] = 0x80;
-    const view = new DataView(data.buffer);
-    view.setUint32(paddedLength - 8, bitLength >>> 0, true);
-    view.setUint32(paddedLength - 4, Math.floor(bitLength / 0x100000000) >>> 0, true);
+    // Hash full blocks directly, including non-zero-offset subarrays. Only the
+    // final padded block(s) need a copy, even for a large original.
+    const full = input.length - (input.length % 64);
+    const source = new DataView(input.buffer, input.byteOffset, full);
+    const tail = new Uint8Array(input.length - full < 56 ? 64 : 128);
+    tail.set(input.subarray(full)); tail[input.length - full] = 0x80;
+    const padding = new DataView(tail.buffer);
+    padding.setUint32(tail.length - 8, bitLength >>> 0, true);
+    padding.setUint32(tail.length - 4, Math.floor(bitLength / 0x100000000) >>> 0, true);
+    const m = new Uint32Array(16);
     let a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
-    for (let offset = 0; offset < data.length; offset += 64) {
-      const m = new Uint32Array(16);
-      for (let i = 0; i < 16; i++) m[i] = view.getUint32(offset + i * 4, true);
+    for (let offset = 0; offset < full + tail.length; offset += 64) {
+      const view = offset < full ? source : padding, start = offset < full ? offset : offset - full;
+      for (let i = 0; i < 16; i++) m[i] = view.getUint32(start + i * 4, true);
       let a = a0, b = b0, c = c0, d = d0;
       for (let i = 0; i < 64; i++) {
         let f, g;
@@ -82,6 +87,18 @@
     out.setUint32(0, a0, true); out.setUint32(4, b0, true); out.setUint32(8, c0, true); out.setUint32(12, d0, true);
     return hex(output);
   }
+  async function backupHashes(value, {onProgress} = {}) {
+    const bytes = bytesOf(value), chunkSize = 4 * 1024 * 1024;
+    const sha256 = await sha256Hex(bytes), md5 = md5Hex(bytes);
+    const blocks = [], total = Math.ceil(bytes.length / chunkSize);
+    for (let i = 0; i < total; i++) {
+      blocks.push(total === 1 ? md5 : md5Hex(bytes.subarray(i * chunkSize, (i + 1) * chunkSize)));
+      onProgress?.({completed: i + 1, total});
+      if (typeof document !== "undefined" && total > 1) await new Promise(resolve => setTimeout(resolve, 0));
+    }
+    const sliceMd5 = bytes.length <= 262144 ? md5 : md5Hex(bytes.subarray(0, 262144));
+    return {md5, sha256, sliceMd5, blocks};
+  }
   const CRC_TABLE = (() => {
     const table = new Uint32Array(256);
     for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : c >>> 1; table[n] = c >>> 0; }
@@ -89,7 +106,8 @@
   })();
   function crc32(value) {
     let crc = 0xffffffff;
-    for (const byte of bytesOf(value)) crc = CRC_TABLE[(crc ^ byte) & 0xff] ^ (crc >>> 8);
+    const bytes = bytesOf(value);
+    for (let i = 0; i < bytes.length; i++) crc = CRC_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
     return (crc ^ 0xffffffff) >>> 0;
   }
   function u16(bytes, offset) { return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint16(offset, true); }
@@ -438,16 +456,6 @@
     return typeof root.GifReader === "function" && typeof root.GifWriter === "function"
       ? { reader: root.GifReader, writer: root.GifWriter } : null;
   }
-  function gifLoopCount(bytes) {
-    for (let i = 0; i + 11 < bytes.length; i++) {
-      if (bytes[i] !== 0x4e || bytes[i + 1] !== 0x45) continue;
-      if (text(bytes.subarray(i, i + 11)) !== "NETSCAPE2.0") continue;
-      let p = i + 11;
-      if (bytes[p] === 0x03) return bytes[p + 1] | (bytes[p + 2] << 8);
-      return 0;
-    }
-    return 0;
-  }
   function medianCutPalette(pixels, maxColors) {
     let boxes = [pixels];
     while (boxes.length < maxColors) {
@@ -496,22 +504,23 @@
     const width = reader.width, height = reader.height, total = reader.numFrames();
     if (!width || !height || !total) return { reason: "GIF 尺寸或帧数无效" };
     const canvas = new Uint8Array(width * height * 4);
-    const frames = [];
-    for (let index = 0; index < total; index++) {
+    // Two passes retain a single frame instead of the entire uncompressed animation.
+    const decodeFrame = index => {
       const info = reader.frameInfo(index);
-      if (!info?.width || !info?.height) return { reason: "GIF 帧信息无效" };
+      if (!info?.width || !info?.height) throw new Error("GIF 帧信息无效");
       canvas.fill(0);
       reader.decodeAndBlitFrameRGBA(index, canvas);
+      if(info.width===width&&info.height===height)return {info,patch:canvas};
       const patch = new Uint8Array(info.width * info.height * 4);
       for (let row = 0; row < info.height; row++) {
         const start = ((info.y + row) * width + info.x) * 4;
         patch.set(canvas.subarray(start, start + info.width * 4), row * info.width * 4);
       }
-      frames.push({ info, patch });
-    }
+      return {info,patch};
+    };
     const counts = new Map();
-    for (const frame of frames) {
-      const patch = frame.patch;
+    for (let index=0;index<total;index++) {
+      const {patch}=decodeFrame(index);
       for (let i = 0; i < patch.length; i += 4) {
         if (patch[i + 3] < 128) continue;
         const key = (patch[i] << 16) | (patch[i + 1] << 8) | patch[i + 2];
@@ -541,9 +550,9 @@
     // headroom; an overflow always lands above the original length and is then
     // rejected by the caller.
     const buffer = new Uint8Array(bytes.length + (2 << 20));
-    const writer = new api.writer(buffer, width, height, { palette, loop: gifLoopCount(bytes) });
-    for (const frame of frames) {
-      const { info, patch } = frame;
+    const writer = new api.writer(buffer, width, height, { palette, loop: reader.loopCount() });
+    for (let index=0;index<total;index++) {
+      const {info,patch}=decodeFrame(index);
       const indexed = new Uint8Array(info.width * info.height);
       for (let i = 0, p = 0; i < patch.length; i += 4, p++) {
         indexed[p] = patch[i + 3] < 128 ? 0 : nearest(patch[i], patch[i + 1], patch[i + 2]);
@@ -899,18 +908,35 @@
     const replacements = Object.create(null), extensions = Object.create(null), paths = Object.create(null), decisions = [], output = [];
     let done=0;
     options.onProgress?.({stage:"image",completed:0,total:entries.length});
+    // Day and night may use the same animated background. Cache only within
+    // this archive and only when the GIF processing settings also match.
+    const animations = new Map();
     const processed = await mapConcurrent(entries, options.concurrency || defaultConcurrency(3), async entry => {
       const bytes = entry.bytes;
       let result = { bytes, decision: { path: entry.name, mime: mimeFromBytes(bytes, entry.name), used: false, reason: "非图片资源" } };
-      if (result.decision.mime.startsWith("image/")) result = await compressImage(bytes, entry.name, codecOptions);
+      let hashes;
+      if (result.decision.mime === "image/gif" && bytes.length >= 65536 && !codecOptions.skipPaths?.includes(entry.name)) {
+        const target = resolveImageTarget(entry.name, codecOptions);
+        const oldSha = await sha256Hex(bytes);
+        const key = JSON.stringify([oldSha, target.skip, target.gifColors]);
+        if (!animations.has(key)) animations.set(key, (async () => {
+          const image = await compressImage(bytes, entry.name, codecOptions);
+          const digests = image.decision.used ? {oldSha, newSha: await sha256Hex(image.bytes), oldMd5: md5Hex(bytes), newMd5: md5Hex(image.bytes)} : null;
+          return {image, digests};
+        })());
+        const cached = await animations.get(key);
+        result = {...cached.image, decision: {...cached.image.decision, path: entry.name, role: target.role}};
+        hashes = cached.digests;
+      } else if (result.decision.mime.startsWith("image/")) result = await compressImage(bytes, entry.name, codecOptions);
       if (result.decision.used) {
-        const [oldSha, newSha] = await Promise.all([sha256Hex(bytes), sha256Hex(result.bytes)]);
-        replacements[md5Hex(bytes)] = md5Hex(result.bytes);
+        const [oldSha, newSha] = hashes ? [hashes.oldSha, hashes.newSha] : await Promise.all([sha256Hex(bytes), sha256Hex(result.bytes)]);
+        const oldMd5 = hashes?.oldMd5 || md5Hex(bytes);
+        replacements[oldMd5] = hashes?.newMd5 || md5Hex(result.bytes);
         replacements[oldSha] = newSha;
         const nextName = result.decision.outputName || entry.name;
         paths[entry.name] = nextName;
         const extension = nextName.match(/\.([A-Za-z0-9]+)$/)?.[0] || "";
-        extensions[md5Hex(bytes)] = extension; extensions[oldSha] = extension;
+        extensions[oldMd5] = extension; extensions[oldSha] = extension;
       }
       options.onProgress?.({stage:"image",completed:++done,total:entries.length,name:entry.name});
       return {entry, result, outputName: result.decision.used ? (result.decision.outputName || entry.name) : entry.name};
@@ -975,7 +1001,7 @@
     const blob = await new Promise((resolve, reject) => canvas.toBlob(value => value ? resolve(value) : reject(new FreeCodecError("字体预览编码失败", "font_preview_encode_failed")), "image/png"));
     return { ...info, family, blob, release() { if (face) root.document.fonts.delete(face); root.URL.revokeObjectURL(url); } };
   }
-  const api = { FreeCodecError, RED_ZIP, RED_GALLERY, RED_PRIVATE, COMPRESSION_PRESETS, imageRole, requantizeGif, sha256Hex, md5Hex, crc32, mimeFromBytes, readZipEntries, writeZipEntries, inspectContainer, extractPrivatePreviewImages, compressImage, compressRed, inspectFont, fontPreview, nineSlicePaths };
+  const api = { FreeCodecError, RED_ZIP, RED_GALLERY, RED_PRIVATE, COMPRESSION_PRESETS, imageRole, requantizeGif, sha256Hex, md5Hex, backupHashes, crc32, mimeFromBytes, readZipEntries, writeZipEntries, inspectContainer, extractPrivatePreviewImages, compressImage, compressRed, inspectFont, fontPreview, nineSlicePaths };
   if (root && typeof root === "object") root.ReedenFreeCodec = api;
   return api;
 });

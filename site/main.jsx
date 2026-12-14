@@ -3,6 +3,7 @@ import {createRoot} from "react-dom/client";
 import Shell from "./shell";
 import "./styles.css";
 import "./ui.css";
+import "./glass.css";
 
 const vendors = new Map();
 

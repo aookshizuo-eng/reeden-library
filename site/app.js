@@ -99,7 +99,7 @@ async function loadFreeCodec() {
   if (window.ReedenFreeCodec || window.REEDEN_FREE_CODEC) return window.ReedenFreeCodec || window.REEDEN_FREE_CODEC;
   if (freeCodecModule !== undefined) return freeCodecModule;
   try {
-    const loaded = await import("./free_codec.js");
+    const loaded = await import("./free_codec.js?v=20261213-backup");
     // The codec is a UMD file. In an ES module import its exports live on the
     // namespace only when bundled; the browser build also publishes the same
     // object on globalThis, so prefer that canonical object.
@@ -164,7 +164,7 @@ function updateRuntimeMode() {
       ? "当前 APK/静态网页没有本机后端。请在“设置 → 资源库连接”填写 Cloudflare Worker 地址和同步 Token 后，手机与电脑才会共用 R2。"
       : remoteUnavailable
       ? (freeCodecReady() ? "同步 API 暂时不可用，已切换为本地浏览器处理模式。处理结果会在 API 恢复后同步；页面关闭会暂停本地任务。" : "同步 API 不可用；本地浏览器处理器尚未加载，未执行压缩或上传。请检查同步 API 地址与网络后重试；压缩本身在当前设备完成，不需要电脑。")
-      : "当前为多设备同步模式：手机和电脑共用同一个 API 与 R2。压缩和重新封包在当前设备浏览器中进行，页面关闭后处理会暂停。";
+      : "本机压缩，关闭页面会暂停处理。";
   }
   const input = $("#apiBaseInput");
   if (input && !connectionDirty && document.activeElement !== input) input.value = apiBase;
@@ -521,6 +521,7 @@ async function loadLibraryAfterConnection({fromSave = false} = {}) {
   try {
     if(apiBase)await ensureWriteAccess();
     await restoreDeviceCache();
+    if(!current())return;
     if (state.storage?.mode === "browser-local" && Array.isArray(browserLibraryRecordsCache)) {
       storageReady = true;
       renderStorageSummary(state.storage);
@@ -529,7 +530,9 @@ async function loadLibraryAfterConnection({fromSave = false} = {}) {
       state.assets = browserLibraryRecordsCache.filter(item => item.kind === "asset");
       renderThemes(); renderFonts(); renderAssets();
     }
-    await loadStorage();
+    // After authentication, fetch the cold index alongside storage configuration.
+    // Local-service mode has different API routes and must keep the original order.
+    await Promise.all([loadStorage(),remote&&!browserLibraryRecordsCache?loadBrowserLibraryRecords():null]);
     if (!current()) return;
     libraryStarted = true;
     status("正在读取共享库（2/3 记录清单）…");
@@ -699,7 +702,7 @@ function updateCacheInfo() {
   const time = browserLibraryRecordsLoadedAt ? new Date(browserLibraryRecordsLoadedAt).toLocaleString("zh-CN") : "";
   $$("[data-cache-info]").forEach(el => {
     el.textContent = !cachePersistent ? "本地缓存不可用；请检查浏览器的存储权限。"
-      : time ? `本机缓存 · ${time} 更新 · 其他设备有新增时点刷新`
+      : time ? `上次更新 ${time}`
       : "首次连接将读取云端清单，之后优先使用本机缓存。";
   });
 }
@@ -723,6 +726,7 @@ function hydrateLocalSnapshots() {
     }
   } catch {}
 }
+const loadedCatalog={};
 const BROWSER_TASK_CONCURRENCY = 3;
 const BROWSER_RECORD_CACHE_TTL = 15000;
 let browserLibraryRecordsCache;
@@ -987,9 +991,9 @@ function deadlineSignal(timeout, outer){
     timedOut:()=>controller.signal.reason===reason,
     dispose(){clearTimeout(timer);if(outer)outer.removeEventListener('abort',onAbort);}};
 }
-async function transferFetch(url,options={},timeout=45000){
+async function transferFetch(url,options={},timeout=45000,consume=null){
   const outer=transferSignal(),deadline=deadlineSignal(timeout,outer);
-  try{return await fetch(url,{...options,signal:deadline.signal});}
+  try{const response=await fetch(url,{...options,signal:deadline.signal});return consume?await consume(response):response;}
   catch(error){
     if(outer?.aborted)throw outer.reason;
     if(deadline.timedOut())throw new Error(`连接超时：${new URL(url,location.href).pathname}；文件已保留，可重试`);
@@ -1008,9 +1012,9 @@ function uploadRequest(url,options,label,idleMs=60000){
     const touch=()=>{clearTimeout(idle);idle=setTimeout(()=>{complete(new Error(`上传连接 ${Math.round(idleMs/1000)} 秒无响应；文件已保留，可重试`));xhr.abort();},idleMs);};
     xhr.open(options.method,url);xhr.timeout=600000;
     for(const [key,value]of new Headers(options.headers))xhr.setRequestHeader(key,value);
-    xhr.upload.onprogress=event=>{touch();if(event.lengthComputable)transferStage(`上传 ${formatBytes(event.loaded)} / ${formatBytes(event.total)}`,label);};
+    xhr.upload.onprogress=event=>{if(ended)return;touch();if(options.onProgress){options.onProgress(event.loaded);return;}if(event.lengthComputable)transferStage(`上传 ${formatBytes(event.loaded)} / ${formatBytes(event.total)}`,label);};
     xhr.onprogress=touch;
-    xhr.onload=()=>{const headers=new Headers();for(const line of xhr.getAllResponseHeaders().trim().split(/[\r\n]+/)){const at=line.indexOf(':');if(at>0)headers.append(line.slice(0,at),line.slice(at+1).trim());}complete(null,new Response(xhr.responseText,{status:xhr.status,headers}));};
+    xhr.onload=()=>{const headers=new Headers();for(const line of xhr.getAllResponseHeaders().trim().split(/[\r\n]+/)){const at=line.indexOf(':');if(at>0)headers.append(line.slice(0,at),line.slice(at+1).trim());}complete(null,new Response([204,205,304].includes(xhr.status)?null:xhr.responseText,{status:xhr.status,headers}));};
     xhr.onerror=()=>complete(new Error('上传连接中断；文件已保留，可重试'));xhr.ontimeout=()=>complete(new Error('上传超过 10 分钟；文件已保留，可重试'));xhr.onabort=()=>complete(signal?.reason||new Error('上传已暂停'));
     signal?.addEventListener('abort',abort,{once:true});touch();xhr.send(options.body);
   });
@@ -1026,7 +1030,7 @@ function acquireCodecWorker() {
   if (typeof Worker === "undefined" || codecWorkerDisabled) return null;
   const wanted = processingConcurrency();
   for (let index = codecWorkers.length; index < wanted; index++) {
-    try { codecWorkers.push(new Worker("./free_codec_worker.js?v=20261118-progress")); }
+    try { codecWorkers.push(new Worker("./free_codec_worker.js?v=20261213-backup")); }
     catch { codecWorkerDisabled = true; break; }
   }
   if (!codecWorkers.length) { codecWorkerDisabled = true; return null; }
@@ -1624,7 +1628,7 @@ async function flushPan123PendingResults(){
       const data=await response.json().catch(()=>({}));
       if(!response.ok||!data.ok||!data.item)throw new Error(data.error||`HTTP ${response.status}`);
       const record=[...state.themes,...state.fonts,...state.assets].find(row=>row.id===item.theme_id);
-      if(record){Object.assign(record,data.item);updateCachedRecord(record);}
+      if(record){Object.assign(record,data.item);updateCachedRecord(record);if(originalBackupKey(record))await settleBackupBytes(record,{ok:true});}
     }catch{remaining.push(item);}
   }
   saveQueuedPan123Results(remaining);return items.length-remaining.length;
@@ -1814,126 +1818,149 @@ async function pan123DirectBackup(record,codec,config,inMemoryBytes,context){
 // 128 MB/isolate 的上限，平台随即回 503 HTML 错误页。降到 3 路：两条主题最多
 // 6 片（约 70 MB），配合下面的大对象单路上传，峰值稳定在安全线以内。
 const BAIDU_PART_CONCURRENCY=3;
-// 百度上传接口不支持跨域，字节必须经 Worker 中转。为避免 123 那种「本地字节
-// 丢了就误判失败」，这里同样先查百度目录：同路径同大小即幂等补记，不重传。
+// A freshly checked buffer can be reused until its last consumer releases it.
+// Reloads, reselected files and R2 fallback downloads are always hashed again.
+const backupChecksums=new WeakMap();
+const backupBlobs=new WeakMap();
+const durableBackups=new WeakSet();
+async function hashOriginal(codec,bytes,label){
+  if(backupChecksums.has(bytes))return backupChecksums.get(bytes);
+  const onProgress=({completed,total})=>transferStage(`校验原包 ${completed}/${total} 片`,label);
+  const hashes=await runCodecTask('backupHashes',{bytes,onProgress},()=>codec.backupHashes(bytes,{onProgress}));
+  backupChecksums.set(bytes,hashes);
+  return hashes;
+}
+function assertBackupReceipt(result,size,sha256){
+  if(!result?.ok||result.verified!==true||!(result.fs_id||result.fileId)||!result.key||
+    Number(result.bytes)!==size||!sha256||result.sha256!==sha256){
+    throw new Error('百度网盘未返回匹配的文件编号、大小和内容校验值，已保留原包，请重试');
+  }
+}
 async function backupOriginalToBaidu(record,codec,inMemoryBytes){
-  // 重试/刷新后内存字节可能已丢，先查本机持久暂存；R2 原包仍是最后兜底。
-  if(!inMemoryBytes?.length)inMemoryBytes=await loadBackupBytes(record.id);
-  let md5=record.original_md5;
-  if(!md5&&inMemoryBytes?.length){
-    const hashed=await runCodecTask('hashes',{items:[{bytes:inMemoryBytes}],options:{concurrency:1}},async()=>({results:[{md5:await codec.md5Hex(inMemoryBytes)}]}));
-    md5=hashed.results[0].md5;record.original_md5=md5;updateCachedRecord(record);
-  }
-  if(!/^[a-f0-9]{32}$/i.test(String(md5||'')))throw new Error('缺少原包 MD5，请在详情里点「重新选择原文件」补上校验值');
-  md5=String(md5).toLowerCase();
-  const baseName=(String(record.source_name||redDownloadLabel(record)).replace(/\.red$/i,'').replace(/[\\/:*?"<>|]/g,'_').slice(0,180)||'theme');
-  let fileName=baseName+'.red';
-  const size=Number(record.original_size)||inMemoryBytes?.length||0;
-  // 入库时算好的整包 SHA256 就是「内容指纹」：查重和上传都带上它，Worker 才能
-  // 按内容比对，而不是只看文件名+大小（同名重新导出的主题不会再被误判成已备份）。
+  const label=record.name||record.id;
+  const fileName=(String(record.source_name||redDownloadLabel(record)).replace(/\.red$/i,'').replace(/[\\/:*?"<>|]/g,'_').slice(0,180).replace(/[\uD800-\uDBFF]$/,'')||'theme')+'.red';
   const knownSha=String(record.original_sha256||'').toLowerCase();
-  let checked=null;
-  try{
-    const response=await transferFetch(apiUrl('/api/backup/baidu/check'),{method:'POST',headers:requestHeaders({'Content-Type':'application/json'}),body:JSON.stringify({name:fileName,size,md5,sha256:knownSha,folder:baiduBackupFolder()})},30000);
-    const data=await response.json().catch(()=>({}));
-    if(!response.ok||!data.ok)throw new Error(data.error||`百度目录查询失败（HTTP ${response.status}）`);
-    checked=data;
-  }catch(error){
-    if(transferController?.signal.aborted)return {paused:true};
-    // 目录查不到不能当失败：只有完全没有字节来源时才需要报错。
-    if(!inMemoryBytes?.length&&!record.original_url)throw error;
-  }
-  // 注意：百度 list 返回的 md5 是它自己的秒传码（可能含非 hex 字符），不等于标准文件 MD5，
-  // 不能拿来和我们的 md5 比对。内容依据用我们入库时算的整包 SHA256：同名 + 同大小 +
-  // 同 sha256 才算「已备份」；同名同大小但 sha 不同就是重新导出的另一份内容，
-  // 下面会换带 MD5 短码的名字，绝不覆盖网盘里已有的原包（Worker 侧 create 也是 rtype=2）。
-  if(checked?.exists&&checked?.matches){
-    const existing={ok:true,provider:'baidu',key:checked.path,fileId:String(checked.item?.fs_id||''),bytes:Number(checked.item?.size)||size,sha256:record.original_sha256||'',reused:true,verified:true};
-    await persistPan123BackupResult(record,md5,existing);return existing;
-  }
-  // 同名但内容不同：换带 MD5 短码的名字，绝不覆盖网盘里已有的原包。
-  if(checked?.exists)fileName=`${baseName}-${md5.slice(0,8)}.red`;
-  let bytes=inMemoryBytes;
-  if(!bytes){
-    if(!record.original_url)throw new Error('百度网盘里没有该原包，本机暂存也已释放；请在详情里点「重新选择原文件」，只补备份，不用重新导入');
-    transferStage('从 R2 读取原包（历史记录重试）',record.name||record.id);
-    const raw=await transferFetch(assetUrl(record.original_url),{headers:requestHeaders()},180000);
-    if(!raw.ok)throw new Error(`无法读取 R2 原包（HTTP ${raw.status}）`);
-    bytes=new Uint8Array(await raw.arrayBuffer());
-  }
-  if(!bytes.length)throw new Error('原包为空');
-  // 整包 SHA256 在入库预检时已算过（record.original_sha256），这里只用于回写记录，
-  // 直接复用，别对几十 MB 的原包再算一遍。分片 MD5 是上传必需的，仍需计算。
-  const sha256=String(record.original_sha256||'').toLowerCase()||await codec.sha256Hex(bytes);
-  const chunkSize=4*1024*1024,parts=Math.max(1,Math.ceil(bytes.length/chunkSize));
-  // md5Hex 是同步纯计算：几十 MB 连续算会把界面卡住几百毫秒（手机上更明显），
-  // 每片之间让出一帧，进度条和暂停按钮才点得动。
-  const blocks=[];
-  for(let index=0;index<parts;index++){
-    blocks.push(codec.md5Hex(bytes.subarray(index*chunkSize,Math.min(bytes.length,(index+1)*chunkSize))));
-    if(parts>3&&index%2===1)await new Promise(resolve=>setTimeout(resolve,0));
-  }
-  transferStage('上传原包到百度网盘',record.name||record.id);
-  // 分片并行双段直传：整包一次性 POST 会让 Worker 同时持有整包与分片副本，
-  // 40MB+ 原包容易撞上 Workers 的内存上限，平台直接回一条没有正文的 503
-  // （界面只能显示「百度上传失败（HTTP 503）」）；两段链路串行也慢得多。
-  // 拆成 4MB 分片后每片是独立请求，浏览器与 Worker 同时多路并行；5 路是实测
-  // 在手机上既能吃满上行、又不会把内存和连接占满的档位。
-  const began=await baiduBackupRequest('/api/backup/baidu/begin',{method:'POST',headers:requestHeaders({'Content-Type':'application/json'}),body:JSON.stringify({name:fileName,size:bytes.length,md5,sha256:knownSha,blocks,folder:baiduBackupFolder()})},60000,{attempts:2});
-  if(began.reused){
-    const existing={ok:true,provider:'baidu',key:began.key,fileId:String(began.fs_id||''),bytes:Number(began.bytes)||bytes.length,sha256,reused:true,verified:true};
-    await persistPan123BackupResult(record,md5,existing);return existing;
-  }
-  const remotePath=String(began.path||'');
-  // return_type=2 表示百度已判定整包秒传（分片全部命中），不必再传字节。
-  const finalBlocks=[...blocks];
-  if(Number(began.parts)>0){
-    let finished=0;
-    await mapConcurrent(Array.from({length:parts},(_,index)=>index),BAIDU_PART_CONCURRENCY,async index=>{
-      const chunk=bytes.subarray(index*chunkSize,Math.min(bytes.length,(index+1)*chunkSize));
-      // 分片本身在 Worker 侧已有 3 次退避重试，这里只补一次「浏览器到 Worker」
-      // 的网络抖动；两层各 3 次会把限流放大成 9 次重传，又慢又更容易最终失败。
-      const part=await baiduBackupRequest(`/api/backup/baidu/part?uploadid=${encodeURIComponent(began.uploadid)}&partseq=${index}`,{
-        method:'POST',headers:requestHeaders({'Content-Type':'application/octet-stream','X-Baidu-Uploadid':encodeURIComponent(began.uploadid),'X-Baidu-Path':encodeURIComponent(remotePath),'X-Baidu-Filename':encodeURIComponent(fileName),'X-Baidu-Partseq':String(index)}),body:chunk
-      },120000,{attempts:2});
-      if(part.md5)finalBlocks[index]=String(part.md5);
-      finished++;
-      // 让进度里看得到片数在走，避免大原包被误当成卡死。
-      if(!transferController?.signal.aborted)transferStage(`上传原包到百度网盘（${finished}/${parts} 片）`,record.name||record.id);
+  const knownMd5=String(record.original_md5||'').toLowerCase();
+  const size=Number(record.original_size)||0, folder=baiduBackupFolder();
+  const post=(step,payload,timeout,attempts=2)=>baiduBackupRequest(step,{
+    method:'POST',headers:requestHeaders({'Content-Type':'application/json'}),body:JSON.stringify(payload)
+  },timeout,{attempts});
+  let bytes=inMemoryBytes||await loadBackupBytes(record.id);
+  if(!bytes?.length){
+    // Only historical records without local bytes need a separate directory
+    // lookup. For new imports begin performs the very same check once.
+    if(knownSha&&size){
+      const checked=await post('/api/backup/baidu/check',{name:fileName,size,md5:knownMd5,sha256:knownSha,folder,matchContent:true},30000);
+      const recoveredMd5=knownMd5||checked.item?.md5;
+      if(checked.matches&&checked.item?.sha256===knownSha&&/^[a-f0-9]{32}$/i.test(recoveredMd5||'')){
+        const result={ok:true,provider:'baidu',key:checked.path,fs_id:checked.item.fs_id,bytes:checked.item.size,sha256:knownSha,reused:true,verified:true};
+        assertBackupReceipt(result,size,knownSha);
+        await persistPan123BackupResult(record,recoveredMd5,result);
+        return result;
+      }
+    }
+    if(!record.original_url)throw new Error('找不到可核对的原包，请在详情里点「重新选择原文件」补备份');
+    transferStage('从 R2 读取原包',label);
+    bytes=await transferFetch(assetUrl(record.original_url),{headers:requestHeaders()},180000,async response=>{
+      if(!response.ok)throw new Error(`无法读取 R2 原包（HTTP ${response.status}）`);
+      return new Uint8Array(await response.arrayBuffer());
     });
   }
-  // finish 现在也允许网络重试：Worker 侧的 create 幂等（同 uploadid + rtype=2，
-  // 撞上「文件已存在」会按大小核对后当成功），丢一个响应不会再让整条主题白传。
-  const result=await baiduBackupRequest('/api/backup/baidu/finish',{method:'POST',headers:requestHeaders({'Content-Type':'application/json'}),body:JSON.stringify({name:fileName,size:bytes.length,md5,sha256,blocks:finalBlocks,uploadid:began.uploadid,path:remotePath})},120000,{attempts:3});
+  if(!bytes.length||size&&bytes.length!==size)throw new Error('原包大小和入库记录不符，请重新选择原文件');
+  const {md5,sha256,blocks,sliceMd5}=await hashOriginal(codec,bytes,label);
+  if((knownSha&&knownSha!==sha256)||(knownMd5&&knownMd5!==md5))throw new Error('原包内容和入库时的校验值不符，请重新选择原文件');
+  record.original_md5=md5;
+  const chunkSize=4*1024*1024,parts=blocks.length;
+  transferStage('核对百度网盘分片',label);
+  const payload={name:fileName,size:bytes.length,md5,sha256,blocks,folder,sliceMd5,matchContent:true};
+  const began=await post('/api/backup/baidu/begin',payload,60000);
+  let result=began;
+  // Older Pages builds omit the verified flag and original digest on reuse.
+  // Confirm the actual file against their directory API before releasing bytes.
+  if(began.reused&&began.verified===undefined&&began.key&&began.fs_id){
+    const name=began.key.split('/').pop();
+    const check=await post('/api/backup/baidu/check',{name,size:bytes.length,md5,sha256,folder},30000);
+    if(check.matches&&check.path===began.key&&check.item?.sha256===sha256&&
+       check.item.size===bytes.length&&String(check.item.fs_id)===String(began.fs_id)){
+      result={...began,verified:true,sha256};
+    }
+  }
+  if(began.reused)assertBackupReceipt(result,bytes.length,sha256);
+  if(began.reused)transferStage(began.reuseMode==='rapid'?'百度网盘秒传成功':'已匹配网盘原包，无需上传',label);
+  if(!began.reused){
+    if(!began.uploadid||!began.path||Number(began.parts)!==parts&&Number(began.parts)!==0)throw new Error('百度网盘返回的上传会话或片数无效');
+    const pending=began.pendingParts??(Number(began.parts)===0?[]:blocks.map((_,i)=>i));
+    if(!Array.isArray(pending)||pending.some(i=>!Number.isInteger(i)||i<0||i>=parts)||new Set(pending).size!==pending.length)throw new Error('百度网盘返回的待上传分片清单无效');
+    const blob=backupBlobs.get(bytes);
+    let finished=parts-pending.length, failure=null;
+    const sent=new Map();
+    const totalBytes=pending.reduce((sum,i)=>sum+Math.min(chunkSize,bytes.length-i*chunkSize),0);
+    let lastPaint=0;
+    const progress=(force=true)=>{
+      if(!force&&performance.now()-lastPaint<120)return;
+      lastPaint=performance.now();
+      const loaded=Array.from(sent.values()).reduce((sum,n)=>sum+n,0);
+      const stage=loaded===totalBytes?'等待百度网盘确认':`上传原包到百度网盘（${finished}/${parts} 片）`;
+      transferStage(stage,`${formatBytes(loaded)} / ${formatBytes(totalBytes)} · ${label}`);
+      if(transferState.active&&transferState.total===1&&totalBytes)$('#transferProgressBar').value=Math.min(99,100*loaded/totalBytes);
+    };
+    progress();
+    // Let in-flight requests settle before returning a failure. Never leave
+    // old uploads running behind the retry button or the next batch.
+    await mapConcurrent(pending,BAIDU_PART_CONCURRENCY,async index=>{
+      if(failure||transferSignal()?.aborted)return;
+      const chunk=bytes.subarray(index*chunkSize,(index+1)*chunkSize);
+      try{
+        const part=await baiduBackupRequest(`/api/backup/baidu/part?uploadid=${encodeURIComponent(began.uploadid)}&partseq=${index}`,{
+          method:'POST',onProgress:n=>{sent.set(index,Math.min(n,chunk.length));progress(false);},headers:requestHeaders({'Content-Type':'application/octet-stream','X-Baidu-Uploadid':encodeURIComponent(began.uploadid),
+            'X-Baidu-Path':encodeURIComponent(began.path),'X-Baidu-Filename':encodeURIComponent(fileName),'X-Baidu-Partseq':String(index),
+            'X-Baidu-MD5':blocks[index],'X-Baidu-Size':String(bytes.length)}),body:blob?blob.slice(index*chunkSize,(index+1)*chunkSize):chunk
+        },120000,{attempts:2});
+        if(part.partseq!==index||part.bytes!==chunk.length||String(part.md5||'').toLowerCase()!==blocks[index])throw new Error('分片长度、顺序或 MD5 校验失败');
+        sent.set(index,chunk.length);finished++;progress();
+      }catch(error){
+        failure ||= new Error(`第 ${index+1}/${parts} 片上传失败，${error.message||'连接中断'}`);
+      }
+    });
+    if(failure)throw failure;
+    if(transferSignal()?.aborted)throw transferSignal().reason;
+    transferStage('合并并核对网盘文件',label);
+    result=await post('/api/backup/baidu/finish',{...payload,uploadid:began.uploadid,path:began.path},120000,3);
+  }
+  assertBackupReceipt(result,bytes.length,sha256);
+  if(!began.reused)transferStage('保存备份记录',label);
   await persistPan123BackupResult(record,md5,result);
   return result;
 }
-// 百度备份的 API 调用统一走这里：5xx/429/408 与网络超时都是平台或网盘侧的瞬时故障，
-// 各步骤都幂等（begin 命中同名同大小直接复用、分片按 partseq 覆盖、finish 由 Worker
-// 侧按 uploadid 幂等创建），重试比让整个主题失败更划算；4xx 业务错误重试无用，
-// 立刻抛出并保留真实原因。attempts 可按步骤收紧——分片在 Worker 里已重试过，
-// 两层都 3 次会把一次限流放大成 9 次 4 MB 重传。
 async function baiduBackupRequest(path,options,timeout,{retryNetwork=true,attempts=3}={}){
   let lastError=null;
   for(let attempt=0;attempt<attempts;attempt++){
     try{
-      const response=await transferFetch(apiUrl(path),options,timeout);
-      const data=await response.json().catch(()=>({}));
+      // Share the four small-object slots across files. The timeout on
+      // chunk uploads tracks inactivity, so a slow moving upload can finish.
+      const read=async response=>({response,data:await response.json().catch(()=>({}))});
+      const {response,data}=options.onProgress
+        ? await withUploadSlot(async()=>{
+            options.onProgress(0);
+            return read(await uploadRequest(apiUrl(path),options,'百度网盘',timeout));
+          })
+        : await transferFetch(apiUrl(path),options,timeout,read);
       if(response.ok&&data.ok)return data;
       const message=data.error||`百度备份服务暂时不可用（HTTP ${response.status}），原包已保留，稍后重试即可`;
-      if(!(response.status>=500||response.status===429||response.status===408)){
+      if(!(response.status>=500||response.status===429||response.status===408||response.status===425||response.ok&&!data.error)){
         const fatal=new Error(message);fatal.fatal=true;throw fatal;
       }
       lastError=new Error(message);
     }catch(error){
       if(error?.fatal)throw error;
       if(transferController?.signal.aborted)throw error;
-      // 建文件一旦在网络上失联，重发可能多出一份文件；这种情况交给用户重试，
-      // 下次 begin 会按「同名+同大小」直接复用，本来就幂等。
       if(!retryNetwork)throw error;
       lastError=error instanceof Error?error:new Error(String(error));
     }
-    await new Promise(resolve=>setTimeout(resolve,500*(attempt+1)+Math.random()*400));
+    if(attempt+1<attempts){
+      transferStage(`连接中断，正在重试（${attempt+1}/${attempts-1}）`,transferState.current);
+      await new Promise(resolve=>setTimeout(resolve,500*(attempt+1)+Math.random()*400));
+    }
   }
   throw lastError||new Error('百度备份请求未完成，原包已保留，稍后重试即可');
 }
@@ -2016,7 +2043,11 @@ async function backupOneOriginal(record,codec,context){
 }
 // 成功才释放本机字节；失败/暂停/待补记一律保留内存与 IndexedDB 暂存，刷新后仍可直接重试。
 async function settleBackupBytes(record,result){
-  if(!result?.ok)return;
+  if(!result?.ok){
+    const bytes=backupByteStash.get(record.id);
+    if(bytes&&durableBackups.has(bytes))backupByteStash.delete(record.id);
+    return;
+  }
   backupByteStash.delete(record.id);
   try{await clearBackupBytes(record.id);}catch{}
 }
@@ -2036,6 +2067,7 @@ function createBackupPipeline({codec,context,limit=2}){
     // 顺带把此前「已上传、状态没写回」的记录补记一次，整批只做一次。
     if(!flushOnce)flushOnce=(async()=>{try{await flushPan123PendingResults();}catch{}})();
     await flushOnce;
+    if(originalBackupKey(record)){await settleBackupBytes(record,{ok:true});backed++;return;}
     const result=await backupOneOriginal(record,codec,context);
     await settleBackupBytes(record,result);
     if(result.ok)backed++;
@@ -2046,17 +2078,31 @@ function createBackupPipeline({codec,context,limit=2}){
     if(!transferController?.signal.aborted)transferStage(`原包备份 ${backed}/${backed+failed+pending} 已完成${failed?`，${failed} 个失败`:''}`,record.name||record.id);
   };
   const pump=()=>{
+    if(transferController?.signal.aborted)paused=true;
+    if(paused){
+      for(const record of queue.splice(0)){pending++;outcomes.push({record,paused:true});}
+    }
     while(!paused&&running<limit&&queue.length){
       const record=queue.shift();running++;
-      settle(record).then(()=>{running--;pump();});
+      settle(record).catch(error=>{
+        failed++;outcomes.push({record,error:pan123Failure(error,'backup')});
+      }).finally(()=>{running--;pump();});
     }
     if(closed&&!running&&!queue.length&&finishDone){const finish=finishDone;finishDone=null;finish(summary());}
   };
   return {
-    push(record){if(closed||paused)return;queue.push(record);pump();},
+    push(record){if(closed)return;queue.push(record);pump();},
     close(){closed=true;pump();return done;},
     summary,
   };
+}
+let retryBackupRecords=[];
+function showBackupOutcome(records,issue=''){
+  retryBackupRecords=records.filter(pendingPan123Backup);
+  const panel=$('#importBackupResult'),button=$('#retryImportBackups');
+  if(!panel||!button)return;
+  panel.hidden=button.hidden=!retryBackupRecords.length;
+  $('#importBackupMessage').textContent=issue||'原包备份尚未完成，已保留本地副本。';
 }
 async function runPan123Backups(records) {
   // 先把此前「123 已上传、状态没写回」的记录补记，避免重复上传和持续误报失败。
@@ -2071,12 +2117,12 @@ async function runPan123Backups(records) {
     // 一批主题共享同一个目标目录与 listFolder 句柄：目录 FileId 只解析一次。
     const context={listFolder:pan123ListFolderFactory(config.token)};
     // 主题级并发：复用入库时暂存的本地字节，原包不写 R2；只有历史记录重试才读 R2。
-    const width=Math.min(3,pending.length);
+    const width=Math.min(2,pending.length);
     const outcomes=await mapConcurrent(pending,width,async record=>{
       if(transferController.signal.aborted)return {paused:true};
       const result=await backupOneOriginal(record,codec,context);
       await settleBackupBytes(record,result);
-      if(!result?.paused&&!result?.error&&!result?.syncPending)transferDone(record.name);
+      if(!result?.paused)transferDone(record.name,Boolean(result?.error||result?.syncPending));
       return result;
     });
     const paused=transferController.signal.aborted;
@@ -2089,11 +2135,10 @@ async function runPan123Backups(records) {
     }
     const pendingNote=writebackPending?`，${writebackPending} 个已上传、备份状态待补记（原包字节已保留，点重试即可）`:'';
     const message=issue?`压缩版已入 R2；本次 ${backed} 个原包已备份${pendingNote}，${issue}（共 ${failedCount} 个失败）。可稍后重试待备份，无需重新上传。`:paused?`压缩版已入 R2；${providerLabel}备份已暂停，可稍后重试待备份。`:`压缩版已入 R2；本次 ${backed} 个原包已备份到 ${providerLabel}${pendingNote}。`;
-    operationMessage(status,message,!!issue);finishTransferProgress(message,failedCount);
+    showBackupOutcome(pending,issue||pendingNote);
+    operationMessage(status,message,!!issue);finishTransferProgress(message,failedCount+writebackPending);
   }catch(error){operationMessage(status,`压缩版已入 R2；${providerLabel}备份未完成：${error.message}`,true);finishTransferProgress(`压缩版已入 R2；${providerLabel}备份稍后重试`,1);}
   finally{
-    const retained=new Set(pending.filter(record=>backupByteStash.has(record.id)).map(record=>record.id));
-    for(const id of [...backupByteStash.keys()])if(!retained.has(id))backupByteStash.delete(id);
     backupPhaseActive=false;suppressCloudJob=previous;$('#pauseTransfer').textContent='暂停，稍后继续';renderThemes();updateBulkControls();
   }
 }
@@ -2103,7 +2148,8 @@ async function retryPan123Backups(themes) {
   if(synced)renderThemes();
   if(!backupConnectionReady()&&!await ensureBackupConnection()){operationMessage($('#pan123BackupStatus'),`请先连接${backupProviderLabel()}。未备份的原包仍保留在本地或历史 R2 副本。`,true);return;}
   const targets=(Array.isArray(themes)?themes:state.themes).filter(pendingPan123Backup);
-  if(!targets.length){operationMessage($('#pan123BackupStatus'),'所选主题没有待补备份的原包');return;}
+  if(!targets.length){showBackupOutcome([]);operationMessage($('#pan123BackupStatus'),synced?'已补记网盘备份':'所选主题没有待补备份的原包');return;}
+  if(state.operation)return;
   setView('import');setOperation('backup-123');
   try{await runPan123Backups(targets);}finally{setOperation('');}
 }
@@ -2115,12 +2161,13 @@ async function retryOnePan123Backup(theme, button) {
   if(!backupConnectionReady()&&!await ensureBackupConnection()){operationMessage(status,`请先连接${providerLabel}`,true);return;}
   button.disabled=true;const label=button.textContent;button.textContent='补记中…';
   operationMessage(status,`正在查询 ${providerLabel} 并补记备份…`);
+  if(!transferState.active)transferController=new AbortController();
   setOperation('backup-123-one');
   try{
     const codec=await browserCodec();
     const context={listFolder:pan123ListFolderFactory(pan123BackupConfig().token)};
     let synced=0;try{synced=await flushPan123PendingResults();}catch{}
-    if(synced){renderThemes();openThemeDialog(theme.id);}
+    if(synced){renderThemes();openThemeDialog(theme.id);if(originalBackupKey(theme))return;}
     const result=await backupOriginalTo123(theme,codec,backupByteStash.get(theme.id),context);
     if(result?.paused)operationMessage(status,'已暂停，原包仍保留');
     else if(result?.syncPending){
@@ -2150,21 +2197,21 @@ async function reselectBackupFiles(targets){
   if(!picked.length)return;
   if(state.operation){operationMessage(status,'正在处理中，请等当前任务结束后再补选原文件',true);return;}
   operationMessage(status,`正在核对 ${picked.length} 个原文件…`);
-  const codec=await browserCodec(),byMd5=new Map(),byName=new Map();
+  const codec=await browserCodec(),byMd5=new Map(),bySha=new Map();
   for(const file of picked){
     const bytes=new Uint8Array(await file.arrayBuffer());
-    byMd5.set(await codec.md5Hex(bytes),{bytes,file});
-    byName.set(file.name,{bytes,file});
+    const hashes=await hashOriginal(codec,bytes,file.name);
+    byMd5.set(hashes.md5,{bytes,file});bySha.set(hashes.sha256,{bytes,file});
   }
   const matched=[];
   for(const record of targets){
     const md5=String(record.original_md5||'').toLowerCase();
-    const hit=byMd5.get(md5)||byName.get(String(record.source_name||''))||byName.get(String(record.name||''));
+    const hit=record.original_sha256?bySha.get(record.original_sha256.toLowerCase()):byMd5.get(md5);
     if(!hit)continue;
     backupByteStash.set(record.id,hit.bytes);await stashBackupBytes(record.id,hit.bytes);
     matched.push(record);
   }
-  if(!matched.length){operationMessage(status,'这些文件与待补备份的原包不匹配（按 MD5 或文件名核对），库里没有任何改动',true);return;}
+  if(!matched.length){operationMessage(status,'这些文件与待补备份的原包不匹配（按 SHA-256 或 MD5 核对），库里没有任何改动',true);return;}
   operationMessage(status,`已匹配 ${matched.length} 个原文件，正在备份到${backupProviderLabel()}…`);
   await retryPan123Backups(matched);
 }
@@ -2528,7 +2575,7 @@ function objectLabel(value) {
     .replace(/\s+/g, " ")
     .replace(/^[.\s-]+|[.\s-]+$/g, "")
     .trim();
-  return text.slice(0, 80).replace(/[.\s]+$/, "");
+  return text.replace(/\.{2,}/g, "-").slice(0, 80).replace(/[\uD800-\uDBFF]$/, "").replace(/[.\s]+$/, "");
 }
 function objectFileName(sha, extension, label) {
   const safe = objectLabel(label);
@@ -2558,54 +2605,56 @@ function looksLikeHtml(text, response) {
 }
 async function uploadBrowserObject(kind, sha, extension, body, contentType, label = "", targetRecord = null) {
   const path = `/api/objects/${encodeURIComponent(kind)}/${encodeURIComponent(objectFileName(sha, extension, label))}`;
-  const request = (method) => uploadRequest(apiUrl(path), {
-    method,
-    headers: requestHeaders({ "Content-Type": contentType || "application/octet-stream", "X-Content-SHA256": sha }),
-    body,
+  const size=body.byteLength??body.size;
+  const retryKey=apiBase+'|'+path+'|'+sha;
+  const headMatches=async()=>{
+    if(kind==='records'||size<=65536)return false;
+    try{
+      const head=await transferFetch(apiUrl(path),{method:'HEAD',headers:requestHeaders(),cache:'no-store'},12000);
+      return head.ok&&head.headers.get('X-Content-SHA256')===sha&&Number(head.headers.get('Content-Length'))===size;
+    }catch(error){if(transferSignal()?.aborted)throw error;return false;}
+  };
+  const request=method=>uploadRequest(apiUrl(path),{
+    method,body,headers:requestHeaders({"Content-Type":contentType||"application/octet-stream","X-Content-SHA256": sha,"X-Upload-Bytes":String(size)})
   },label);
-  if(uploadAttempts.has(path+'|'+sha) && kind!=='records' && (body?.byteLength||body?.size||0)>65536) {
-    const head=await transferFetch(apiUrl(path),{method:'HEAD',headers:requestHeaders()});
-    if(head.ok&&head.headers.get('X-Content-SHA256')===sha)return path;
-  }
-  // PUT is the canonical R2 object method. A few WebView proxies and older
-  // Worker deployments reject PUT with 405; retrying as POST keeps the same
-  // content-addressed endpoint while the Worker accepts both methods.
-  uploadAttempts.add(path+"|"+sha);
-  const heavy = (body?.byteLength || body?.size || 0) >= HEAVY_UPLOAD_BYTES && kind !== "records";
-  const send = (method) => (heavy ? withHeavyUploadSlot(() => request(method)) : withUploadSlot(() => request(method)));
-  let response = await send("PUT");
-  if (response.status === 405) response = await send("POST");
-  let text = await response.text();
-  let retries = 0;
-  while (!response.ok && retries < 2 && (TRANSIENT_UPLOAD_STATUS.has(response.status) || looksLikeHtml(text, response))) {
-    retries++;
-    transferStage(`上传被网络抖断，重试（第 ${retries} 次）`, label || sha.slice(0, 8));
-    await new Promise(resolve => setTimeout(resolve, 500 * retries + Math.random() * 500));
-    response = await send("PUT");
-    text = await response.text();
-  }
-  if (!response.ok) {
-    let data = {};
-    try { data = text ? JSON.parse(text) : {}; } catch {}
-    if (response.status === 401) {
-      throw new Error("当前设备缺少正确的写入 Token。请导入已有设备的加密配置或填写正确 Token；重复保存同一个错误 Token 不会恢复权限。");
+  const heavy=size>=HEAVY_UPLOAD_BYTES&&kind!=='records';
+  const send=method=>(heavy?withHeavyUploadSlot:withUploadSlot)(()=>request(method));
+  let method='PUT';
+  for(let attempt=0;attempt<3;attempt++){
+    if(attempt){
+      transferStage(`连接中断，正在重试（${attempt}/2）`,label||sha.slice(0,8));
+      await new Promise(resolve=>setTimeout(resolve,400*attempt+Math.random()*300));
     }
-    if (response.status === 405) {
-      throw new Error("同步 API 返回 405：请确认填写的是带 API 的 Pages 地址或 Worker 地址，而不是 GitHub Pages 或控制台地址，并重新部署最新 Worker");
+    if(transferSignal()?.aborted)throw transferSignal().reason;
+    if(uploadAttempts.has(retryKey)&&await headMatches())return path;
+    if(uploadAttempts.size>=512)uploadAttempts.delete(uploadAttempts.values().next().value);
+    uploadAttempts.add(retryKey);
+    let response,text;
+    try{
+      response=await send(method);
+      if(response.status===405&&method==='PUT'){method='POST';response=await send(method);}
+      text=await response.text();
+    }catch(error){
+      if(transferSignal()?.aborted)throw error;
+      if(attempt<2)continue;
+      if(await headMatches())return path;
+      throw error;
     }
-    if (looksLikeHtml(text, response)) {
-      throw new Error(`上传失败（HTTP ${response.status}：Cloudflare 边缘节点返回了临时错误页${retries ? `，已自动重试 ${retries} 次` : ""}）。服务器没有收到这次上传，文件仍在本机，稍后重试即可。`);
+    let stored=null;
+    try{stored=JSON.parse(text);}catch{}
+    if(response.ok&&stored?.ok&&stored.filename&&stored.sha256===sha&&stored.bytes===size){
+      if(targetRecord&&stored.item)Object.assign(targetRecord,stored.item);
+      return `/api/objects/${encodeURIComponent(kind)}/${encodeURIComponent(stored.filename)}`;
     }
-    const detail = data.error || data.message || String(text || "").trim().slice(0, 240);
-    throw new Error(`上传失败（${response.status}）${detail ? `：${detail}` : ""}`);
+    if(response.status===401)throw new Error("写入口令无效，请在设置中导入设备配置或更新口令。");
+    if(response.status===405)throw new Error("同步 API 返回 405，请检查设置中的 Worker 或 Pages 地址。");
+    if(response.status===413)throw new Error(stored?.error||"文件超过服务器的单次上传上限，原件已保留。");
+    if(response.ok&&stored?.ok)throw new Error("服务器回执的文件名、大小或 SHA-256 校验不符，原文件已保留。");
+    const html=looksLikeHtml(text,response);
+    if(attempt<2&&(TRANSIENT_UPLOAD_STATUS.has(response.status)||response.ok||html&&response.status>=500||response.status===409&&kind!=='records'&&stored?.error?.includes('正在由其他设备上传')))continue;
+    if(html)throw new Error(`上传失败（HTTP ${response.status}），Cloudflare 边缘节点返回了临时错误页。原件已保留，请稍后重试。`);
+    throw new Error(`上传失败（HTTP ${response.status}），${stored?.error||stored?.message||'未收到有效的上传回执，请重试'}`);
   }
-  // The Worker may rename the object to avoid a name clash, so keep whatever
-  // filename it actually stored; later reads and deletes must hit that object.
-  let stored = null;
-  try { stored = text ? JSON.parse(text) : null; } catch {}
-  if(targetRecord && stored?.item)Object.assign(targetRecord,stored.item);
-  if (stored?.filename) return `/api/objects/${encodeURIComponent(kind)}/${encodeURIComponent(stored.filename)}`;
-  return path;
 }
 async function uploadBrowserRecord(record, codec) {
   // Records are immutable content-addressed objects. Keep a stable asset id
@@ -3864,7 +3913,12 @@ function updateTransferProgress(patch = {}) {
   if($('#localResumePanel'))$('#localResumePanel').hidden=transferState.active||!localTransferRows.length;
   $('#pauseTransfer').hidden=!transferState.active||!transferController;$('#pauseTransfer').disabled=!!transferController?.signal.aborted;
   const settings=$('#compressionSettings');if(settings){settings.hidden=transferState.active;if(transferState.active)settings.open=false;}
-  const bar=$('#transferProgressBar');if(transferState.active)bar.removeAttribute('value');
+  const bar=$('#transferProgressBar');
+  const part=stageText.match(/（(\d+)\/(\d+) 片）/);
+  if(transferState.active){
+    if(part&&total===1)bar.value=Math.min(99,Math.round(100*Number(part[1])/Number(part[2])));
+    else if(!completed||completed===total)bar.removeAttribute('value');
+  }
 
   persistJobProgress({status: transferState.active ? "running" : "completed", stage: stageText,
     current: currentText, completed: transferState.completed, failed: transferState.failed, total});
@@ -3875,6 +3929,7 @@ function revealTransferProgress() {
   try { panel.scrollIntoView({block: "nearest", behavior: "smooth"}); } catch { panel.scrollIntoView(); }
 }
 function beginTransferProgress(title, total, items = [], options = {}) {
+  showBackupOutcome([]);
   if(!transferController || !commitBatchBusy)transferController=new AbortController();
   transferStartedAt=Date.now();$("#transferElapsed").textContent="已用 0:00";clearInterval(transferClock);transferClock=setInterval(()=>{
     const seconds=Math.floor((Date.now()-transferStartedAt)/1000);$('#transferElapsed').textContent=`已用 ${Math.floor(seconds/60)}:${String(seconds%60).padStart(2,'0')}`;
@@ -3886,8 +3941,8 @@ function beginTransferProgress(title, total, items = [], options = {}) {
   if(options.persist!==false)createCloudJob(title, total, items).catch(() => {});
 }
 function transferStage(stage, current = "") {
-  if(transferController?.signal.aborted)return;
-  updateTransferProgress({ active: true, stage, current });
+  if(transferController?.signal.aborted||!transferState.active)return;
+  updateTransferProgress({ stage, current });
 }
 function transferDone(current = "", failed = false) {
   updateTransferProgress({ completed: transferState.completed + 1, failed: transferState.failed + (failed ? 1 : 0), current });
@@ -4063,7 +4118,7 @@ function updateBulkControls() {
   });
   $$(".sync-theme, .sync-font, .sync-asset").forEach(button => { const kind = button.classList.contains("sync-font") ? "font" : button.classList.contains("sync-asset") ? "asset" : "theme"; button.disabled = Boolean(state.operation) || !r2Enabled() || storageSettingsPending() || button.dataset.completed === "true" || isAssetBusy(kind, button.dataset.id); });
   $$(".delete-record").forEach(button => { const kind = button.dataset.kind; button.disabled = Boolean(state.operation) || isAssetBusy(kind, button.dataset.id); });
-  $$(".commit-theme, .discard-review, .rebuild-preview, #chooseThemes, #chooseThemeFolder, #indexThemeFolder, #addThemeButton, #chooseFonts, #chooseFontFolder, #chooseAssets, #chooseAssetFolder, #chooseUnifiedFiles, #chooseUnifiedFolder, #scanButton, #indexExistingCloud, #storageForm button[type='submit']").forEach(button => { button.disabled = Boolean(state.operation); });
+  $$(".commit-theme, .discard-review, .rebuild-preview, #chooseThemes, #chooseThemeFolder, #indexThemeFolder, #chooseFonts, #chooseFontFolder, #chooseAssets, #chooseAssetFolder, #chooseUnifiedFiles, #chooseUnifiedFolder, #scanButton, #indexExistingCloud, #storageForm button[type='submit']").forEach(button => { button.disabled = Boolean(state.operation); });
   $$(".rebuild-preview").forEach(button => { button.disabled = Boolean(state.operation) || isAssetBusy("theme", button.dataset.id); });
   $("#storageForm button[type='submit']").disabled = Boolean(state.operation) || activeJobs().length > 0;
   $$(".commit-theme").forEach(button => { button.disabled = Boolean(state.operation) || storageSettingsPending(); button.title = storageSettingsPending() ? "请先保存设置" : ""; });
@@ -4108,20 +4163,22 @@ function setView(view, replace = false) {
   });
   closeMobileMore();
   $("#topbarTitle").textContent = viewNames[view];
-  $("#addThemeButton").hidden = view === "import";
   // During startup the boot sequence already loads storage and then all
   // libraries. Loading here too would race a second, differently-deduplicated
   // request and make the card count flicker between raw and merged records.
-  if (state.storage && libraryStarted) {
+  if (state.storage && libraryStarted && (!browserSyncEnabled() || !browserLibraryRecordsCache || loadedCatalog[view]!==browserLibraryRecordsCache)) {
     if (view === "themes") loadThemes().catch(error => toast(error.message));
     if (view === "fonts") loadFonts().catch(error => toast(error.message));
     if (view === "assets") loadAssets().catch(error => toast(error.message));
   }
   if (libraryStarted && view === "jobs") loadJobs().catch(() => {});
-  if (libraryStarted && view === "storage") loadStorage().catch(error => toast(error.message));
+  if (libraryStarted && view === "storage") {
+    loadStorage().catch(error => toast(error.message));
+    if(apiBase)primeBaiduAuthorize().catch(()=>{});
+  }
   // 分类标签页不依赖记录：读库失败（例如未连接共享库）时也要先把分类摆出来，
   // 否则整块区域只剩「正在读取收藏…」，看起来像页面坏了。
-  if (view === "assets") renderAssetFilterTabs();
+  if (view === "assets" && !libraryStarted) renderAssetFilterTabs();
 }
 function setImportKind(kind) {
   state.importKind = kind;
@@ -5027,7 +5084,7 @@ function renderThemes() {
     return `<article class="theme-card" data-theme-id="${escapeHtml(theme.id)}">
       <button class="theme-card-hit" type="button" data-theme-open="${escapeHtml(theme.id)}" aria-label="查看 ${escapeHtml(title)} 的详情"></button>
       <div class="theme-preview">${preview.url ? `<div class="theme-thumbnail"><img src="${escapeHtml(assetUrl(preview.url))}" alt="${escapeHtml(title)} 主题预览" loading="lazy" /></div>` : '<span class="preview-empty">暂无预览</span>'}<span class="preview-caption" title="作者：${escapeHtml(author)}">${escapeHtml(author)}</span><button class="theme-more" type="button" data-theme-details="${escapeHtml(theme.id)}" aria-label="查看 ${escapeHtml(title)} 的详情">⋯</button></div>
-      <div class="theme-info">${isNewArrival(theme) ? '<span class="arrival-label">新入库</span>' : ''}<div class="item-heading">${selectInput('theme', theme.id, `主题 ${title}`, isAssetBusy('theme', theme.id))}<h3 class="theme-title">${escapeHtml(title)}</h3></div>${categories.length || tags.length ? `<div class="theme-meta"><span class="theme-categories">${categories.map(category => `<em>${escapeHtml(category)}</em>`).join('')}${tags.map(tag => `<em class="is-tag" title="标签：${escapeHtml(tag)}">#${escapeHtml(tag)}</em>`).join('')}</span></div>` : ''}${theme.sync_error ? `<p class="inline-error">${escapeHtml(typeof theme.sync_error === 'string' ? theme.sync_error : Object.values(theme.sync_error).join('；'))}</p>` : ''}${theme.cleanup_warning ? `<p class="inline-error">${escapeHtml(typeof theme.cleanup_warning === 'string' ? theme.cleanup_warning : Object.values(theme.cleanup_warning).join('；'))}</p>` : ''}</div>
+      <div class="theme-info">${isNewArrival(theme) ? '<span class="arrival-label" title="新入库">新入库</span>' : ''}<div class="item-heading">${selectInput('theme', theme.id, `主题 ${title}`, isAssetBusy('theme', theme.id))}<h3 class="theme-title">${escapeHtml(title)}</h3></div>${categories.length || tags.length ? `<div class="theme-meta"><span class="theme-categories">${categories.map(category => `<em>${escapeHtml(category)}</em>`).join('')}${tags.map(tag => `<em class="is-tag" title="标签：${escapeHtml(tag)}">#${escapeHtml(tag)}</em>`).join('')}</span></div>` : ''}${theme.sync_error ? `<p class="inline-error">${escapeHtml(typeof theme.sync_error === 'string' ? theme.sync_error : Object.values(theme.sync_error).join('；'))}</p>` : ''}${theme.cleanup_warning ? `<p class="inline-error">${escapeHtml(typeof theme.cleanup_warning === 'string' ? theme.cleanup_warning : Object.values(theme.cleanup_warning).join('；'))}</p>` : ''}</div>
     </article>`;
   }).join('');
   $$('#themeList [data-theme-open]').forEach(button => button.addEventListener('click', event => {
@@ -5109,6 +5166,7 @@ async function commitSelection() {
   if (state.operation) { toast("正在处理中，请等当前任务结束后再试"); return; }
   await whenStorageReady();
   try { await ensureWriteAccess(); } catch { return; }
+  if (commitBatchBusy || state.operation) return;
   if (storageSettingsPending()) { toast("设置有未保存的修改，请先在「设置」保存后再上传"); return; }
   const themeIds = state.review.filter(item => selections.review.has(item.staging_id)).map(item => item.staging_id);
   const chosen = state.pending.filter(item => selections.review.has(item.id));
@@ -5142,7 +5200,7 @@ async function commitSelection() {
       if(entry.reused||originalBackupKey(entry.record))deferredCleanup.push(entry.file);
     }
     deferredBackupCleanup.length=0;
-    const remaining = state.pending.length + state.review.length+importIssues.size;
+    const remaining = state.pending.length + state.review.length+importIssues.size+retryBackupRecords.length;
     operationMessage($("#unifiedImportStatus"), remaining ? `仍有 ${remaining} 项待处理或无法读取，原件已保留，见确认区或错误清单。` : "整批上传完成，主题和字体已进入各自资源库，可按最新入库查看。", remaining > 0);
   } finally {
     commitBatchBusy = false;
@@ -5427,7 +5485,7 @@ function libraryRecordCard(kind,record,preview,caption) {
   return `<article class="theme-card catalog-card ${kind}-card ${downloadAction?'has-download':''}" data-record-card="${kind}" data-${kind}-id="${id}">
     <button class="theme-card-hit" type="button" data-record-open="${kind}" data-record-id="${id}" aria-label="查看 ${escapeHtml(name)} 的详情"></button>
     <div class="theme-preview"><div class="theme-thumbnail catalog-${kind}-preview">${preview}</div><span class="preview-caption">${escapeHtml(caption)}</span><button class="theme-more" type="button" data-record-details="${kind}" data-record-id="${id}" aria-label="查看 ${escapeHtml(name)} 的详情">⋯</button></div>
-    <div class="theme-info">${isNewArrival(record)?'<span class="arrival-label">新入库</span>':''}<div class="item-heading">${selectInput(kind,record.id,name,isAssetBusy(kind,record.id))}<h3 class="theme-title">${escapeHtml(name)}</h3></div><div class="theme-meta"><span class="theme-categories">${typeCategory?`<em class="is-key">${escapeHtml(typeCategory)}</em>`:''}${categories.filter(Boolean).map(tag=>`<em>${escapeHtml(tag)}</em>`).join('')}${tags.slice(0,2).map(tag=>`<em>${escapeHtml(tag)}</em>`).join('')}</span><span>${formatBytes(record.bytes)}</span></div>${record.sync_error?`<p class="inline-error">${escapeHtml(typeof record.sync_error==='string'?record.sync_error:Object.values(record.sync_error).join('；'))}</p>`:''}</div>
+    <div class="theme-info">${isNewArrival(record)?'<span class="arrival-label" title="新入库">新入库</span>':''}<div class="item-heading">${selectInput(kind,record.id,name,isAssetBusy(kind,record.id))}<h3 class="theme-title">${escapeHtml(name)}</h3></div><div class="theme-meta"><span class="theme-categories">${typeCategory?`<em class="is-key">${escapeHtml(typeCategory)}</em>`:''}${categories.filter(Boolean).map(tag=>`<em>${escapeHtml(tag)}</em>`).join('')}${tags.slice(0,2).map(tag=>`<em>${escapeHtml(tag)}</em>`).join('')}</span><span>${formatBytes(record.bytes)}</span></div>${record.sync_error?`<p class="inline-error">${escapeHtml(typeof record.sync_error==='string'?record.sync_error:Object.values(record.sync_error).join('；'))}</p>`:''}</div>
     ${downloadAction}
   </article>`;
 }
@@ -5560,6 +5618,7 @@ async function loadAssets(force = false) {
     catch (error) { if (!/404|Not found|不存在/i.test(String(error?.message || ""))) throw error; }
   }
   const latest = new Map();
+  loadedCatalog.assets=records;
   records.filter(item => item.kind === "asset" || item.asset_type === "svg" || item.asset_type === "html").forEach(item => {
     const key = item.id || item.sha256;
     const current = latest.get(key);
@@ -5802,6 +5861,7 @@ function latestRecords(records) {
 }
 async function loadThemes(force = false) {
   const records = browserSyncEnabled() ? await loadBrowserLibraryRecords(force) : latestRecords((await api("/api/themes")).items || []);
+  loadedCatalog.themes=records;
   state.themes = records.filter(item => (item.kind === "theme" || !item.kind) && !retiredThemeIds.has(String(item.id)));
   catalogStatus("theme");
   renderThemes();
@@ -5855,6 +5915,7 @@ async function discardReview(id) { return removeImportItems([id]); }
 
 async function loadFonts(force = false) {
   const records = browserSyncEnabled() ? await loadBrowserLibraryRecords(force) : latestRecords((await api("/api/fonts")).items || []);
+  loadedCatalog.fonts=records;
   state.fonts = records.filter(item => item.kind === "font").map(font => ({ ...font, style: String(font.style || "").trim() || inferFontCategory(font) }));
   catalogStatus("font");
   renderFonts();
@@ -5928,9 +5989,10 @@ function refreshSettingsControls() {
   $('#pan123SettingsSummary').textContent='123 备份已停用，原包统一走百度网盘';
   const baiduEnabled=backupProvider()==='baidu';
   if($('#settingsBackupBaiduEnabled')){
-    $('#settingsBackupBaiduEnabled').checked=baiduEnabled;$('#settingsBackupBaiduEnabled').disabled=Boolean(state.operation);
+    if($('#importBackupConnection'))$('#importBackupConnection').textContent=baiduBackupConnected()?'已连接':'去连接';
+    $('#settingsBackupBaiduEnabled').checked=enabled;$('#settingsBackupBaiduEnabled').disabled=Boolean(state.operation);
     $('#settingsBaiduToggleRow').hidden=!browser;$('#baiduBackupControls').hidden=!baiduEnabled;
-    $('#baiduSettingsSummary').textContent=!baiduEnabled?'已切换到 123 云盘':baiduBackupConnected()?'已连接百度网盘':'未连接，请先完成授权';
+    $('#baiduSettingsSummary').textContent=!enabled?'已关闭自动备份':baiduBackupConnected()?'已连接百度网盘':'未连接，请先完成授权';
     $('#baiduBackupFolder').value=baiduBackupFolder();
     if(baiduEnabled&&!baiduStatusProbed){baiduStatusProbed=true;refreshBaiduStatus(true).catch(()=>{baiduStatusProbed=false;});}
   }
@@ -6224,7 +6286,7 @@ async function commitThemes(ids = [...selections.review], {pipelineBackup = true
             // 又没有文件可用。把本次字节暂存给这条记录，纳入备份队列补备份。
             if(!redAsset && backupOriginals && pendingPan123Backup(existing) && raw?.byteLength){
               backupByteStash.set(existing.id,raw);
-              await stashBackupBytes(existing.id,raw);
+              await stashBackupBytes(existing.id,raw,item.file);
               transferStage(`补备份原包到${backupProviderLabel()}`,name);
               // 字节已就位：立刻塞进流水线，别等整批扫完再统一补备份。
               backupPipeline?.push(existing);
@@ -6267,7 +6329,7 @@ async function commitThemes(ids = [...selections.review], {pipelineBackup = true
           const compress=()=>encrypted?compressPrivateRedViaWorker(raw,codec,compressionOptions):runCodecTask('compressRed',{bytes:raw,options:compressionOptions,onProgress:progress=>transferStage(`${progress.stage==='pack'?'重新封包':'压缩资源'} ${progress.completed}/${progress.total}`,name)},()=>codec.compressRed(raw,compressionOptions));
           const prepare=async()=>{
             transferStage('压缩主题',name);const result=await compress(),compressedBytes=result.bytes;
-            const assetSha=await codec.sha256Hex(compressedBytes);
+            const assetSha=compressedBytes===raw?originalSha:await codec.sha256Hex(compressedBytes);
             let preview=item.preview_blob,previewDetails=item.info.preview_details||{};
             if(!preview){let entries=[];try{entries=encrypted?await codec.extractPrivatePreviewImages(compressedBytes):await codec.readZipEntries(compressedBytes);}catch{}preview=await composeThemePreviewBlob(entries,codec);previewDetails={...previewDetails,kind:previewCompositionKind(entries),simulation:true,encrypted_source:encrypted};}
             const previewUpload=async()=>{if(!preview)return '';const bytes=new Uint8Array(await preview.arrayBuffer());return uploadBrowserObject('previews',await codec.sha256Hex(bytes),'jpg',bytes,'image/jpeg',name+'-预览');};
@@ -6279,10 +6341,11 @@ async function commitThemes(ids = [...selections.review], {pipelineBackup = true
           const operations=await Promise.allSettled([
             prepare(),
             backupOriginals?null:uploadBrowserObject('originals',originalSha,'red',raw,'application/octet-stream',name+'-原包'),
-            backupOriginals?runCodecTask('hashes',{items:[{bytes:raw}],options:{concurrency:1}},async()=>({results:[{md5:await codec.md5Hex(raw)}]})):null
+            backupOriginals?hashOriginal(codec,raw,name):null
           ]);
-          const failure=operations.slice(0,2).find(result=>result.status==='rejected');if(failure)throw failure.reason;
+          const failure=operations.find(result=>result.status==='rejected');if(failure)throw failure.reason;
           const [{compressedBytes,assetSha,compressedPath,previewPath,previewDetails},uploadedOriginalPath,checksums]=operations.map(result=>result.value);
+          if(checksums&&checksums.sha256!==originalSha)throw new Error('原包在读取后发生变化，请重新选择文件');
           const originalPath=backupOriginals?'':uploadedOriginalPath;
           transferStage("保存资源记录",name);
           const record = await uploadBrowserRecord({
@@ -6295,10 +6358,10 @@ async function commitThemes(ids = [...selections.review], {pipelineBackup = true
             compressed_url: compressedPath, library_url: compressedPath, preview_light_url: previewPath, preview_dark_url: "", preview_details: previewDetails,
             saved_to_cloud: true, cloud: "cloudflare_r2", sync_status: { library: "synced" }, sync_error: "", original_url: originalPath,
             original_storage: backupOriginals?backupProvider():'r2',
-            original_md5:checksums?.results?.[0]?.md5||"",original_123:null,original_123_error:"",original_baidu:null,original_baidu_error:""
+            original_md5:checksums?.md5||"",original_123:null,original_123_error:"",original_baidu:null,original_baidu_error:""
           }, codec);
           // 原包不会写 R2：把入库时已在内存的原包字节暂存，紧随其后的网盘备份直接复用。
-          if(backupOriginals && raw?.byteLength){ backupByteStash.set(record.id, raw); await stashBackupBytes(record.id, raw); }
+          if(backupOriginals && raw?.byteLength){ backupByteStash.set(record.id, raw); await stashBackupBytes(record.id, raw,item.file); }
           // 记录已经写进 R2：这条原包可以马上开始传网盘了，不必等别的主题压完。
           backupPipeline?.push(record);
           // 备份成功前不清除本地恢复副本，避免 123 失败时原包无处可取。
@@ -6339,7 +6402,8 @@ async function commitThemes(ids = [...selections.review], {pipelineBackup = true
         // 设置页的备份状态也写一份：这条链路的备份已经落在本批里完成，不再有独立的
         // 「统一备份」阶段去更新它，否则那里永远停在上一批的旧文案。
         operationMessage($('#pan123BackupStatus'),`压缩版已入 R2；本次 ${backupResult?.backed||0} 个原包已备份到 ${backupLabel}${backupResult?.failed?`，${backupResult.failed} 个待重试`:''}${backupResult?.pending?`，${backupResult.pending} 个状态待补记`:''}。`,Boolean(backupResult?.failed));
-        finishTransferProgress(message, failures.length + (backupResult?.failed||0));renderThemes();updateBulkControls();
+        showBackupOutcome(completed,backupResult.outcomes.find(row=>row.error)?.error);
+        finishTransferProgress(message, failures.length + (backupResult?.failed||0)+(backupResult?.pending||0));renderThemes();updateBulkControls();
       }
       const backupEntries=backupOriginals?results.filter(result=>result.record&&!result.redAsset&&!result.reused&&result.item?.file).map(result=>({file:result.item.file,record:result.record})):[];
       const backups=backupEntries.map(entry=>entry.record);
@@ -7373,17 +7437,31 @@ async function transferStore(mode,action,storeName='files') {
 }
 // 网盘备份失败后把原包字节落到本机 IndexedDB：刷新页面、重启 App 后仍能重试，
 // 不再出现「字节已释放，请重新选择文件后备份」这种把用户赶去重导的提示。
-async function stashBackupBytes(id, bytes){
+async function stashBackupBytes(id, bytes, file){
   if(!id||!bytes?.byteLength)return;
-  try{await transferStore('readwrite',store=>store.put({id,bytes:new Uint8Array(bytes),at:Date.now()}),'backups');}catch{}
+  // Blob avoids structured-cloning a multi-MB typed array on the UI thread.
+  const blob=new Blob([bytes]);
+  backupBlobs.set(bytes,blob);
+  try{await transferStore('readwrite',store=>store.put({id,blob,apiBase,localId:localFileIds.get(file),at:Date.now()}),'backups');durableBackups.add(bytes);}
+  catch{toast('浏览器空间不足，未能暂存备份。请保留原文件。');}
 }
 async function loadBackupBytes(id){
   if(!id)return null;
-  try{const row=await transferStore('readonly',store=>store.get(id),'backups');return row?.bytes instanceof Uint8Array?row.bytes:(row?.bytes?.byteLength?new Uint8Array(row.bytes):null);}catch{return null;}
+  try{const row=await transferStore('readonly',store=>store.get(id),'backups');if(row?.apiBase&&row.apiBase!==apiBase)return null;if(row?.blob){const bytes=new Uint8Array(await row.blob.arrayBuffer());backupBlobs.set(bytes,row.blob);return bytes;}return row?.bytes instanceof Uint8Array?row.bytes:(row?.bytes?.byteLength?new Uint8Array(row.bytes):null);}catch{return null;}
 }
 async function clearBackupBytes(id){
   if(!id)return;
-  try{await transferStore('readwrite',store=>store.delete(id),'backups');}catch{}
+  try{
+    // A retry can finish after a reload. Retire only the exact original
+    // checkpoint, never another file sharing its name and byte count.
+    const row=await transferStore('readonly',store=>store.get(id),'backups');
+    if(!row||row.apiBase&&row.apiBase!==apiBase)return;
+    if(row.localId&&(!commitBatchBusy||transferController?.signal.aborted)){
+      await transferStore('readwrite',store=>store.delete(row.localId));
+      await refreshLocalTransfers();
+    }
+    await transferStore('readwrite',store=>store.delete(id),'backups');
+  }catch{toast('备份已完成，浏览器暂存清理失败。');}
 }
 async function backupBytesFor(record){
   return backupByteStash.get(record.id)||await loadBackupBytes(record.id)||null;
@@ -7451,7 +7529,7 @@ async function completeLocalFiles(files) {
     if(!file)continue;
     let id=localFileIds.get(file);
     if(!id){
-      const match=localTransferRows.find(row=>row&&row.file&&row.file.name===file.name&&Number(row.file.size)===Number(file.size));
+      const match=localTransferRows.find(row=>row&&row.file&&row.file.name===file.name&&Number(row.file.size)===Number(file.size)&&row.file.lastModified===file.lastModified);
       if(match){id=match.id;localFileIds.set(file,id);}
     }
     if(id){ids.add(id);cleared.push(file);}
@@ -7903,7 +7981,6 @@ async function pullSharedFiles() {
 }
 $("#chooseThemes").addEventListener("click", () => pickFilesWithAccess("themeInput", analyzeFiles));$("#chooseThemeFolder").addEventListener("click", () => pickFolderWithAccess("themeFolderInput", analyzeFiles));
 $("#indexThemeFolder").addEventListener("click", () => $("#existingThemeFolderInput").click());
-$("#addThemeButton").addEventListener("click", () => { setView("import"); });
 $("#themeInput").addEventListener("change", async e => { await analyzeFiles(e.target.files); e.target.value = ""; });
 $("#themeFolderInput").addEventListener("change", async e => { await analyzeFiles(e.target.files); e.target.value = ""; });
 $("#existingThemeFolderInput").addEventListener("change", async e => { await indexExistingFiles(e.target.files); e.target.value = ""; });
@@ -7929,6 +8006,7 @@ $("#chooseUnifiedFolder").addEventListener("click", () => { if (!state.operation
 $("#unifiedFolderInput").addEventListener("change", async event => { await importUnifiedFiles(event.target.files); event.target.value = ""; });
 $('#backupTo123').checked=localStorage.getItem('reeden-backup-123-enabled')!=='off';
 $('#backupTo123').addEventListener('change',event=>setBackup123Enabled(event.target.checked));
+$('#retryImportBackups')?.addEventListener('click',()=>retryPan123Backups(retryBackupRecords).catch(error=>operationMessage($('#importBackupMessage'),error.message,true)));
 $('#retryPan123Backups').addEventListener('click',()=>retryPan123Backups().catch(error=>operationMessage($('#pan123BackupStatus'),error.message,true)));
 $('#bulkBackup123Theme')?.addEventListener('click',()=>{
   const selected=state.themes.filter(item=>(selections.theme.has(item.id)||selections.theme.has(String(item.id)))&&pendingPan123Backup(item));
@@ -8315,11 +8393,11 @@ async function refreshBaiduStatus(quiet=false){
     refreshSettingsControls();
     if(!quiet)operationMessage(output,data.connected?`已连接百度网盘${data.name?` · ${data.name}`:''}，授权有效期至 ${new Date(data.expires_at).toLocaleDateString()}`:'尚未连接百度网盘，请先打开授权页面并回填授权码');
     // 顺手把授权地址取回来，点按钮时才能在同一个手势里直接开窗（手机端不被拦）。
-    primeBaiduAuthorize().catch(()=>{});
+    if(state.activeView==='storage')primeBaiduAuthorize().catch(()=>{});
     return data;
   }catch(error){if(!quiet)operationMessage(output,error.message,true);return null;}
 }
-let baiduAuthorizeUrl='';
+let baiduAuthorizeUrl='',baiduAuthorizeTask=null;
 function syncBaiduAuthorizeLink(url){
   const link=$('#baiduAuthorizeLink');
   if(!url)return;
@@ -8342,7 +8420,8 @@ async function copyBaiduAuthorizeLink(url){
 }
 async function primeBaiduAuthorize(){
   if(baiduAuthorizeUrl)return baiduAuthorizeUrl;
-  const data=await baiduApi('/api/backup/baidu/authorize');
+  if(!baiduAuthorizeTask)baiduAuthorizeTask=baiduApi('/api/backup/baidu/authorize').finally(()=>{baiduAuthorizeTask=null;});
+  const data=await baiduAuthorizeTask;
   baiduAuthorizeUrl=String(data?.url||'');
   syncBaiduAuthorizeLink(baiduAuthorizeUrl);
   return baiduAuthorizeUrl;
@@ -8421,7 +8500,7 @@ $('#baiduCopyAuthorize').addEventListener('click',async()=>{
 $('#baiduCheckStatus').addEventListener('click',()=>{refreshBaiduStatus().catch(error=>operationMessage($('#baiduBackupStatus'),error.message,true));});
 $('#baiduConnect').addEventListener('click',()=>{connectBaiduBackup().catch(error=>operationMessage($('#baiduBackupStatus'),error.message,true));});
 $('#baiduDisconnect').addEventListener('click',()=>{disconnectBaiduBackup().catch(error=>operationMessage($('#baiduBackupStatus'),error.message,true));});
-if(apiBase)refreshBaiduStatus(true).catch(()=>{});
+
 $("#testStorage").addEventListener("click", event => testStorage("library", event.currentTarget));
 $("#testArchive").addEventListener("click", event => testStorage("archive", event.currentTarget));
 $("#pullStorage").addEventListener("click", event => cloudOperation("pull", event.currentTarget));

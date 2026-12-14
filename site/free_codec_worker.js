@@ -1,5 +1,5 @@
 /* Device-local codec worker. Large RED buffers and image encoding stay off the UI thread. */
-importScripts("./omggif.js", "./free_codec.js?v=20261120-reader");
+importScripts("./omggif.js", "./free_codec.js?v=20261213-backup");
 
 const codec = self.ReedenFreeCodec;
 if (!codec) throw new Error("ReedenFreeCodec 未加载");
@@ -31,13 +31,13 @@ function bytesOf(value) {
 
 function detach(bytes) {
   const view = bytesOf(bytes);
-  return view.buffer.slice(view.byteOffset, view.byteOffset + view.byteLength);
+  return !view.byteOffset && view.byteLength === view.buffer.byteLength ? view.buffer : view.buffer.slice(view.byteOffset, view.byteOffset + view.byteLength);
 }
 
 async function dispatch(request) {
   const {command}=request;
   const options={...(request.options||{}),...(request.progress?{onProgress:progress=>self.postMessage({id:request.id,progress})}:{})};
-  if (["inspectContainer", "compressRed", "inspectFont", "extractPrivatePreviewImages"].includes(command)) {
+  if (["backupHashes", "inspectContainer", "compressRed", "inspectFont", "extractPrivatePreviewImages"].includes(command)) {
     const bytes = bytesOf(request.bytes);
     const result = await codec[command](bytes, options);
     if (result?.bytes instanceof Uint8Array) {

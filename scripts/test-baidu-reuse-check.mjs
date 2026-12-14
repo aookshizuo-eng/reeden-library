@@ -1,4 +1,4 @@
-// 真实浏览器验证「应用层秒传」：百度 check 命中同名同大小（并返回它自己的秒传码）时，
+// 真实浏览器验证「应用层秒传」：百度 begin 命中同名同摘要（并返回它自己的秒传码）时，
 // 必须直接复用、不重复上传。百度 md5 字段是秒传码（含非 hex 字符），不能当标准 MD5 比对。
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
@@ -41,14 +41,20 @@ await context.addInitScript(() => {
 });
 const p = await context.newPage(); p.on('pageerror', e => errors.push(e.message));
 const calls = [];
-await p.route('**/api/backup/baidu/status', async route => route.fulfill({status: 200, contentType: 'application/json', body: '{"ok":true,"connected":true,"name":"会员账号","expires_at":4102444800000}'}));
-await p.route('**/api/backup/baidu/check', async route => {
-  calls.push('check');
-  const size = Number(route.request().postDataJSON().size);
-  // 百度已存在同名同大小文件；md5 是百度的秒传码（含非 hex 字符），绝不能当标准 MD5 比对。
-  return route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({ok: true, exists: true, matches: true,
-    path: '/apps/RedGarden/Red-Garden-Backup/百度复用测试.red', item: {path: '/apps/RedGarden/Red-Garden-Backup/百度复用测试.red', fs_id: '999', size, md5: '2af5c37f8nca561a5e939e668592a8af'}})});
+const legacy=process.argv.includes('--legacy');
+await p.route('**/api/backup/baidu/check',route=>{
+  calls.push('verify');
+  const {name,size,sha256}=route.request().postDataJSON();
+  return route.fulfill({json:{ok:true,matches:true,path:'/apps/RedGarden/Red-Garden-Backup/'+name,item:{fs_id:'999',size,sha256}}});
 });
+await p.route('**/api/backup/baidu/status', async route => route.fulfill({status: 200, contentType: 'application/json', body: '{"ok":true,"connected":true,"name":"会员账号","expires_at":4102444800000}'}));
+await p.route('**/api/backup/baidu/begin', async route=>{
+  calls.push('begin');
+  const {size,sha256}=route.request().postDataJSON();
+  assert.match(sha256,/^[a-f0-9]{64}$/);
+  return route.fulfill({json:{ok:true,verified:legacy?undefined:true,reused:true,provider:'baidu',key:'/apps/RedGarden/Red-Garden-Backup/百度复用测试.red',fs_id:'999',bytes:size,sha256:legacy?undefined:sha256}});
+});
+await p.route('**/api/backup/baidu/part**',route=>{calls.push('upload');return route.abort();});
 await p.route('**/api/backup/baidu/upload', async route => { calls.push('upload'); return route.fulfill({status: 200, contentType: 'application/json', body: '{"ok":true}'}); });
 await p.route('**/api/backup/123/**', async route => { calls.push('123:' + route.request().url()); return route.fulfill({status: 500, contentType: 'application/json', body: '{}'}); });
 try {
@@ -59,11 +65,12 @@ try {
   await p.waitForFunction(() => document.querySelectorAll('#reviewList .review-card').length === 1 && !document.querySelector('#pauseTransfer').offsetParent, {}, {timeout: 60000});
   await p.locator('#commitSelectedThemes').click();
   await p.waitForFunction(() => /已备份到 百度网盘/.test(document.querySelector('#pan123BackupStatus')?.textContent || ''), {}, {timeout: 45000});
-  assert.ok(calls.includes('check'), '必须查重');
-  assert.equal(calls.filter(item => item === 'upload').length, 0, 'check 命中同名同大小时不得重复上传（应用层秒传）');
+  assert.equal(calls.includes('verify'),legacy);
+  assert.ok(calls.includes('begin'), '必须查重');
+  assert.equal(calls.filter(item => item === 'upload').length, 0, 'begin 命中同名同摘要时不得重复上传（应用层秒传）');
   assert.equal(calls.filter(item => item.startsWith('123:')).length, 0, '123 零调用');
   assert.deepEqual(errors, []);
-  console.log('PASS: 百度已有同名同大小文件直接复用，秒传码不被误判为标准 MD5，零重复上传。');
+  console.log('PASS: 百度已有同名同摘要文件直接复用，秒传码不被误判为标准 MD5，零重复上传。');
 } finally {
   await browser.close(); server.close();
 }

@@ -137,8 +137,8 @@ for (const piece of ["async function baiduPrecreateUpload", "async function baid
 // 大对象必须流式写 R2：整块 arrayBuffer + digest + put 会把同一份字节在 isolate
 // 里存三份，40 MB 主题并发几个就撞 128 MB 上限，Cloudflare 直接回 503 HTML 页。
 for (const piece of ["const STREAM_UPLOAD_BYTES = 4 * 1024 * 1024", "async function putObjectStreaming(",
-  "function newDigestStream(", "await Promise.race([hasher.digest", "request.body.getReader()",
-  "new FixedLengthStream(size)", "env.ASSETS.put(candidate, fixed.readable"]) {
+  "async function verifyRepeatedBody(", "source.pipeTo(fixed.writable)", "sha256: digest,",
+  "new FixedLengthStream(size)", "env.ASSETS.put(key, fixed.readable"]) {
   if (!workerApi.includes(piece)) errors.push(`pages/worker-api.js 缺少大对象流式写入 R2：${piece}`);
 }
 {
@@ -146,7 +146,7 @@ for (const piece of ["const STREAM_UPLOAD_BYTES = 4 * 1024 * 1024", "async funct
   const end = workerApi.indexOf("async function putObjectStreaming(", start);
   const src = start >= 0 && end > start ? workerApi.slice(start, end) : "";
   if (!src) errors.push("pages/worker-api.js 里找不到 putObject，无法确认大对象是否流式写入");
-  else if (src.indexOf("putObjectStreaming(") < 0 || src.indexOf("putObjectStreaming(") > src.indexOf("request.arrayBuffer()"))
+  else if (src.indexOf("putObjectStreaming(") < 0 || src.indexOf("putObjectStreaming(") > src.indexOf("readSmallObject(") || src.includes("request.arrayBuffer()"))
     errors.push("pages/worker-api.js 的 putObject 先整块 arrayBuffer 再分流，大对象仍会把 isolate 内存顶满（503 的来源）");
 }
 {
@@ -204,7 +204,7 @@ if (!app.includes('"X-Content-SHA256": sha')) errors.push("site/app.js 上传时
 // 「上传失败（503）：<!DOCTYPE html>…」。必须识别并给出可重试的短文案。
 if (app.includes("const detail = data.error || data.message || responseText.trim()"))
   errors.push("site/app.js 又把响应正文原样当错误显示，Cloudflare 的 503 HTML 页面会整段糊在界面上");
-if (!app.includes("while (!response.ok && retries < 2")) errors.push("site/app.js 上传缺少瞬时 5xx 重试，一次边缘抖动就会把整个主题判失败");
+if (!app.includes("for(let attempt=0;attempt<3;attempt++)") || !app.includes("TRANSIENT_UPLOAD_STATUS.has(response.status)")) errors.push("site/app.js 上传缺少瞬时 5xx 重试，一次边缘抖动就会把整个主题判失败");
 if (!workerApi.includes('"stage", "current"')) errors.push("pages/worker-api.js 的 updateJob 丢弃 current，后台任务看不出在传哪个文件");
 if (!workerApi.includes("const hasAutoCategories = Object.hasOwn(payload, \"auto_categories\")") || !workerApi.includes('kind === "theme" && hasAutoCategories ? {auto_categories')) errors.push("pages/worker-api.js 的分类接口不能清除自动生成的类别，用户删掉的 auto tag 会复活");
 if (!workerApi.includes("async function savePan123DirectResult") || !workerApi.includes("return savePan123DirectResult(request, env)")) errors.push("pages/worker-api.js 缺少浏览器直连备份的结果写回接口，直连上传会无处落库");

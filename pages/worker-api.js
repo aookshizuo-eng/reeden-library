@@ -31,6 +31,7 @@ async function loadLibraryIndex(env) {
   if (saved === null) return loadLibraryIndex(env);
   return {data,etag:saved?.etag};
 }
+const unchangedIndex = Symbol('unchangedIndex');
 async function mutateLibraryIndex(env, change) {
   // 多主题原包备份会并发写回：一批若干主题的 /result 同时到达，或多设备同时备份。
   // ETag 乐观锁撞车后必须退避+抖动，否则无退避的连续重试会互相踩踏——实测 8 个
@@ -39,6 +40,7 @@ async function mutateLibraryIndex(env, change) {
     const current = await loadLibraryIndex(env);
     if (current.data.maintenance?.until > Date.now()) throw problem(423,'资源库正在核对清理，请稍后重试；本地任务已保留');
     const value = await change(current.data);
+    if(value?.[unchangedIndex])return value[unchangedIndex];
     current.data.revision = crypto.randomUUID();current.data.updated_at = new Date().toISOString();
     const saved = await env.ASSETS.put(LIBRARY_INDEX_KEY,JSON.stringify(current.data),{onlyIf:current.etag?{etagMatches:current.etag}:{etagDoesNotMatch:'*'},httpMetadata:{contentType:'application/json'},customMetadata:{maintenance_until:'0'}});
     if (saved !== null) return value;
@@ -47,13 +49,26 @@ async function mutateLibraryIndex(env, change) {
   }
   throw problem(409,'其他设备正在修改资源库，请稍后重试；本地任务已保留');
 }
-async function registerRecord(env, record, sha) {
+async function registerRecord(env, record, sha, bytes) {
   if (!record || !['theme','font','asset'].includes(record.kind) || typeof record.id!=='string' || !record.id || record.id.length>160) throw problem(400,'资源记录格式无效');
+  // Load the index before putting new record JSON. Otherwise a cold migration
+  // may discover that same record before its references have been checked.
+  let stored=false;
   return mutateLibraryIndex(env,async data=>{
     const previous=data.records.find(item=>indexRecordId(item)===indexRecordId(record));
-    if (previous) return previous; // Idempotent replay must not erase user edits.
+    if(previous){
+      if(['sha256','original_sha256'].some(k=>previous[k]&&record[k]&&previous[k]!==record[k]))
+        throw problem(409,'同一记录已有不同内容，原记录未被覆盖');
+      return {[unchangedIndex]:previous};
+    }
     const references=[...referencedObjectKeys(record)].filter(key=>!key.startsWith('records/'));
-    for(const key of references)if(!await env.ASSETS.head(key))throw problem(409,'关联文件不存在，请从恢复任务重新上传：'+key);
+    await Promise.all(references.map(async key=>{
+      if(!await env.ASSETS.head(key))throw problem(409,'关联文件不存在，请从恢复任务重新上传：'+key);
+    }));
+    if(!stored){
+      await env.ASSETS.put('records/'+sha+'.json',bytes,{httpMetadata:{contentType:'application/json'},customMetadata:{sha256:sha}});
+      stored=true;
+    }
     const item={...record,record_sha256:sha};data.records.push(item);return item;
   });
 }
@@ -141,7 +156,7 @@ function corsHeaders(request, env) {
     "Access-Control-Allow-Methods": "GET,HEAD,PUT,POST,PATCH,DELETE,OPTIONS",
     // 百度备份用一组自定义头传元数据。GitHub Pages/APK 访问 pages.dev 是跨域，
     // 这些头不在白名单里预检会直接失败，表现为「请求没发出去就报网络错误」。
-    "Access-Control-Allow-Headers": "Authorization,Content-Type,Content-Length,X-Content-SHA256,X-Pan123-Token,X-Pan123-Folder,X-Pan123-Filename,X-Pan123-Etag,X-Baidu-Filename,X-Baidu-Size,X-Baidu-MD5,X-Baidu-SHA256,X-Baidu-Blocks,X-Baidu-Folder,X-Baidu-Uploadid,X-Baidu-Path,X-Baidu-Partseq,If-None-Match,Range,If-Range",
+    "Access-Control-Allow-Headers": "Authorization,Content-Type,Content-Length,X-Upload-Bytes,X-Content-SHA256,X-Pan123-Token,X-Pan123-Folder,X-Pan123-Filename,X-Pan123-Etag,X-Baidu-Filename,X-Baidu-Size,X-Baidu-MD5,X-Baidu-SHA256,X-Baidu-Blocks,X-Baidu-Folder,X-Baidu-Uploadid,X-Baidu-Path,X-Baidu-Partseq,If-None-Match,Range,If-Range",
     "Access-Control-Expose-Headers": "ETag,X-Content-SHA256,Content-Disposition,Content-Length,Content-Range,Accept-Ranges",
     "Access-Control-Max-Age": "600",
     Vary: "Origin",
@@ -199,7 +214,7 @@ function objectLabel(value) {
     .replace(/\s+/g, " ")
     .replace(/^[.\s-]+|[.\s-]+$/g, "")
     .trim();
-  return text.slice(0, 80).replace(/[.\s]+$/, "");
+  return text.slice(0, 80).replace(/[\uD800-\uDBFF]$/, "").replace(/[.\s]+$/, "");
 }
 function objectSpec(pathname) {
   const match = pathname.match(/^\/api\/objects\/([^/]+)\/([^/]+)$/);
@@ -507,189 +522,167 @@ async function deleteStagingObject(request, env, spec) {
   await env.ASSETS.delete(spec.key);
   return json({ok: true, deleted: spec.key}, 200, request, env);
 }
-// 大对象（4 MB 以上）不能整块读进内存再写 R2：arrayBuffer 拿到一份、digest 再
-// 复制一份、R2 put 内部还要缓冲一份，40 MB 的原包在 isolate 里等于占 100 MB+。
-// Workers 的内存上限是 128 MB/isolate 且被同一 isolate 上的并发请求共享，几个
-// 主题同时保存就会撞线；平台这时不会返回 JSON，而是直接甩一张 503 的 HTML
-// 错误页，客户端只能显示「上传失败（503）：<!DOCTYPE html>…」。
-// 所以大对象改成流式：请求体直接喂给 R2，同时用 crypto.DigestStream 增量算
-// SHA-256，内存只占用几个分片，不再随文件大小增长。
+// 大对象用 R2 的 sha256 写入条件。校验通过后对象才可见，失败无需按名字删除，
+// 也不需要在 Worker 里再算一遍摘要。保留 FixedLengthStream 兼容分块传输的代理。
 const STREAM_UPLOAD_BYTES = 4 * 1024 * 1024;
-function hexFromBytes(bytes) {
-  const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-  let out = "";
-  for (let index = 0; index < view.length; index++) out += view[index].toString(16).padStart(2, "0");
-  return out;
-}
-// Workers 运行时有 crypto.DigestStream；Node 测试环境没有，注入同形状的实现后
-// 走的是同一条流式分支，测试覆盖的是真实逻辑而不是另一套代码。
-function newDigestStream() {
-  const DigestStream = globalThis.crypto?.DigestStream || globalThis.DigestStream;
-  if (typeof DigestStream !== "function") return null;
-  try { return new DigestStream("SHA-256"); } catch { return null; }
-}
-async function putObject(request, env, spec) {
-  if (!originAllowed(request, env, {write: true})) return json({error: "Origin 不在允许列表中"}, 403, request, env);
-  if (!checkWriteToken(request, env)) return json({error: "上传接口需要 SYNC_WRITE_TOKEN"}, 401, request, env, {"WWW-Authenticate": "Bearer"});
-  const indexHead=typeof env.ASSETS.head==='function'?await env.ASSETS.head(LIBRARY_INDEX_KEY):null;
-  if(Number(indexHead?.customMetadata?.maintenance_until)>Date.now())throw problem(423,'资源库正在清理，请稍后继续恢复任务');
-  const length = request.headers.get("Content-Length");
-  if (length !== null && (!/^\d+$/.test(length) || Number(length) > maxUpload(env))) {
-    return json({error: "上传文件超过大小限制"}, 413, request, env);
+
+function objectLength(request, limit) {
+  const wire = request.headers.get("Content-Length");
+  const hint = request.headers.get("X-Upload-Bytes");
+  for (const value of [wire, hint]) {
+    if (value === null) continue;
+    if (!/^\d+$/.test(value)) throw problem(400, "上传文件的字节数无效");
+    if (Number(value) > limit) throw problem(413, `上传文件超过大小限制（上限 ${limit} 字节）`);
   }
-  // The digest is no longer part of the key, so integrity comes from the
-  // declared header (legacy keys still declare it in the path).
-  const declared = String(request.headers.get("X-Content-SHA256") || "").toLowerCase();
-  const hinted = SHA256.test(declared) ? declared : (spec.sha || "");
-  // 记录是小 JSON，要解析；只有确实带得动声明摘要、且长度已知的大对象才走流式。
-  // R2 不接受「长度未知」的流，所以没有 Content-Length 时只能退回整块读取。
-  if (spec.kind !== "records" && hinted && Number(length || 0) >= STREAM_UPLOAD_BYTES
-    && typeof globalThis.FixedLengthStream === "function" && newDigestStream()) {
-    return putObjectStreaming(request, env, spec, hinted, Number(length));
+  if (wire !== null && hint !== null && Number(wire) !== Number(hint)) {
+    throw problem(400, "上传内容的实际字节数与声明不一致");
   }
-  const data = await request.arrayBuffer();
-  if (data.byteLength > maxUpload(env)) return json({error: "上传文件超过大小限制"}, 413, request, env);
-  const actual = await digestHex(data);
-  if (declared && declared !== actual) return json({error: "内容与声明的 SHA-256 不一致", actual}, 400, request, env);
-  if (spec.sha && spec.sha !== actual) return json({error: "SHA-256 与对象路径不一致", actual}, 400, request, env);
-  const key = await resolveObjectKey(env, spec, actual);
-  let item;
-  if (spec.kind === 'records') {
-    let record; try { record=JSON.parse(new TextDecoder().decode(data)); } catch { throw problem(400,'资源记录不是有效 JSON'); }
-    await env.ASSETS.put(key,data,{httpMetadata:{contentType:'application/json'},customMetadata: {sha256: actual}});
-    item=await registerRecord(env,record,actual);
-  } else {
-    // Conditional creation closes the readable-name race between devices.
-    let candidate=key, saved;
-    for(let attempt=0;attempt<6;attempt++) {
-      saved=await env.ASSETS.put(candidate,data,{onlyIf:{etagDoesNotMatch:'*'},httpMetadata:{contentType:contentType(spec)},customMetadata: {sha256: actual}});
-      if(saved!==null)break;
-      const existing=await env.ASSETS.head(candidate);
-      if(existing?.customMetadata?.sha256===actual){saved=existing;break;}
-      candidate=`${spec.kind}/${spec.label || spec.sha}-${actual.slice(0,16)}${attempt?'-'+attempt:''}.${spec.ext}`;
-    }
-    if(saved===null)throw problem(409,'同名文件正在由其他设备上传，请重试');
-    return json({ok:true,key:candidate,filename:candidate.slice(spec.kind.length+1),sha256:actual,bytes:data.byteLength},201,request,env);
-  }
-  const filename = key.slice(spec.kind.length + 1);
-  return json({ok: true, key, filename, sha256: actual, bytes: data.byteLength, item}, 201, request, env);
+  return wire === null && hint === null ? null : Number(wire ?? hint);
 }
-// 流式写入：请求体只读一次，所以名字冲突不能像整块那样重传，改为「先按名字
-// 查重再写」。写入完成后比对增量摘要，不一致就删掉刚写的对象并回 400，保证
-// 「声明值必须等于真实内容」这条约束没有因为省内存而丢掉。
-// 逐块搬运：读完一块就喂给摘要器、再交给 R2，同一时刻内存里只有当前这一块。
-// 不用 ReadableStream.tee()——tee 是「谁拉得快就把块全塞进谁的队列」，摘要分支
-// 是纯内存哈希、几乎瞬间拉完，一旦 R2 侧慢下来（或者条件写入失败根本不读 body），
-// 没被消费的那半就会把整份文件积在内存里，等于白改。这里由 R2 的消费速度直接
-// 决定读取速度，R2 不读我们就不读。
-async function putObjectStreaming(request, env, spec, digest, size) {
-  const candidate = await resolveObjectKey(env, spec, digest);
-  // R2 的 put 只接受「长度已知」的流：请求体、响应体，或者 FixedLengthStream
-  // 的 read 端。自己 new ReadableStream 出来的一段会被直接拒收
-  // （Provided readable stream must have a known length）。所以用声明长度包一层，
-  // 它同时兼任长度校验：实际字节数与 Content-Length 不符就写失败，不会静默截断。
-  const fixed = new FixedLengthStream(size);
-  const hasher = newDigestStream();
-  const hashWriter = hasher ? hasher.getWriter() : null;
-  const source = request.body.getReader();
-  const sink = fixed.writable.getWriter();
-  let bytes = 0, stopped = false, wakeAbort = null;
-  // 条件写入失败（同名已存在）时 R2 不读这段流：此时不能只 abort writable，
-  // abort 要等挂起中的 write 完成，R2 又不读 → 两边互等。用一个显式信号让搬运
-  // 循环立刻退出，pending 的 write 留在流内部自然收尾。
-  const abortSignal = new Promise(resolve => { wakeAbort = resolve; });
-  const stop = () => { if (stopped) return; stopped = true; try { wakeAbort?.(); } catch {} };
-  // 逐块搬运：读完一块就喂摘要器、再交给 R2，同一时刻内存只有当前这一块。
-  // 不用 tee 分流——它的规则是「谁拉得快就把块全塞进谁的队列」，摘要
-  // 分支是纯内存哈希、几乎瞬间拉完，R2 一慢就会把整份文件积在内存里。
-  const pump = (async () => {
-    try {
-      for (;;) {
-        if (stopped) return;
-        const {done, value} = await source.read();
-        if (done) break;
-        bytes += value.byteLength;
-        if (hashWriter) await hashWriter.write(value);
-        if (stopped) return;
-        await Promise.race([sink.write(value), abortSignal]);
-        if (stopped) return;
-      }
-      if (stopped) return;
-      await sink.close();
-      if (hashWriter) await hashWriter.close();
-    } catch (error) {
-      if (stopped) return;
-      try { await sink.abort(error); } catch {}
-      try { await hashWriter?.abort(error); } catch {}
-      throw error;
-    }
-  })();
-  // 由下面的 put / 分支负责收敛，这里只防止未处理的 rejection 冒到运行时。
-  pump.catch(() => {});
-  const releaseBody = async reason => {
-    stop();
-    // 这里一律不 await：writable 的 abort 要等挂起中的 write 结束，而 R2 不读时
-    // 那个 write 永远不会结束，await 会把请求挂死。搬运循环靠上面的 abortSignal
-    // 立即退出，流内部剩下的半截由运行时自己收尾。
-    try { source.cancel(reason).catch(() => {}); } catch {}
-    try { sink.abort(reason).catch(() => {}); } catch {}
-    try { hashWriter?.abort?.(reason)?.catch?.(() => {}); } catch {}
-    try { fixed.readable.cancel(reason).catch(() => {}); } catch {}
-  };
-  let saved;
+
+// 代理可能移除 Content-Length。无论有无自报长度，决不在内存中拼接超限的流。
+async function readSmallObject(request, limit) {
+  if (!request.body) return new Uint8Array();
+  const reader = request.body.getReader();
+  let length = 0;
+  const chunks = [];
   try {
-    saved = await env.ASSETS.put(candidate, fixed.readable, {
-      onlyIf: {etagDoesNotMatch: "*"},
-      httpMetadata: {contentType: contentType(spec)},
-      customMetadata: {sha256: digest},
-    });
+    for (;;) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      length += value.byteLength;
+      if (length > limit) {
+        if (length > STREAM_UPLOAD_BYTES && !request.headers.has("Content-Length") && !request.headers.has("X-Upload-Bytes")) {
+          throw problem(411, "大文件上传需要 Content-Length 或 X-Upload-Bytes，请重新选择文件");
+        }
+        throw problem(413, "上传文件超过大小限制");
+      }
+      chunks.push(value);
+    }
   } catch (error) {
-    await releaseBody(error);
-    if (/FixedLengthStream|known length|length mismatch|超过声明长度|与声明不一致/i.test(error?.message || "")) {
+    reader.cancel(error).catch(() => {});
+    throw error;
+  }
+  if (chunks.length === 1) return chunks[0];
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+  return bytes;
+}
+
+function objectSaved(request, env, spec, key, sha256, bytes, item) {
+  return json({ok:true, key, filename:key.slice(spec.kind.length + 1), sha256, bytes, item}, 201, request, env);
+}
+
+async function checkMaintenance(env) {
+  const indexHead = await env.ASSETS.head(LIBRARY_INDEX_KEY);
+  if (Number(indexHead?.customMetadata?.maintenance_until) > Date.now()) {
+    throw problem(423, "资源库正在清理，请稍后继续恢复任务");
+  }
+}
+
+async function putObject(request, env, spec) {
+  if (!originAllowed(request, env, {write:true})) return json({error:"Origin 不在允许列表中"}, 403, request, env);
+  if (!checkWriteToken(request, env)) return json({error:"上传接口需要 SYNC_WRITE_TOKEN"}, 401, request, env, {"WWW-Authenticate":"Bearer"});
+  const limit = maxUpload(env);
+  const size = objectLength(request, limit);
+  const declared = String(request.headers.get("X-Content-SHA256") || "").toLowerCase();
+  if (declared && !SHA256.test(declared)) throw problem(400, "声明的 SHA-256 格式无效");
+  if (declared && spec.sha && declared !== spec.sha) throw problem(400, "SHA-256 与对象路径不一致");
+  const hinted = declared || spec.sha;
+  if (size >= STREAM_UPLOAD_BYTES) {
+    if (spec.kind === "records") throw problem(413, "资源记录过大，请勿在记录中嵌入文件");
+    if (!hinted) throw problem(400, "上传大文件需要声明 X-Content-SHA256");
+    if (!request.body) throw problem(400, "上传内容为空");
+    return putObjectStreaming(request, env, spec, hinted, size);
+  }
+
+  // 校验、读入与清理锁检查可并行。小文件以条件写入直接试原名，避免每次先 HEAD。
+  const [data] = await Promise.all([readSmallObject(request, Math.min(limit, STREAM_UPLOAD_BYTES)), checkMaintenance(env)]);
+  if (size !== null && data.byteLength !== size) throw problem(400, "上传内容的实际字节数与声明不一致");
+  const actual = await digestHex(data);
+  if (hinted && hinted !== actual) return json({error:"内容与声明的 SHA-256 不一致", actual}, 400, request, env);
+  if (spec.kind === "records") {
+    let record;
+    try { record = JSON.parse(new TextDecoder().decode(data)); } catch { throw problem(400, "资源记录不是有效 JSON"); }
+    const key = `records/${actual}.json`;
+    const item = await registerRecord(env, record, actual, data);
+    return objectSaved(request, env, spec, key, actual, data.byteLength, item);
+  }
+
+  let key = spec.key;
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const saved = await env.ASSETS.put(key, data, {
+      onlyIf:{etagDoesNotMatch:"*"}, httpMetadata:{contentType:contentType(spec)}, customMetadata: {sha256: actual}
+    });
+    if (saved !== null) return objectSaved(request, env, spec, key, actual, data.byteLength);
+    const resolved = await resolveObjectKey(env, spec, actual);
+    key = resolved.key;
+    if (resolved.existing) {
+      if (resolved.existing.size !== data.byteLength) throw problem(409, "已有对象长度异常，请核对原文件");
+      return objectSaved(request, env, spec, key, actual, data.byteLength);
+    }
+  }
+  throw problem(409, "同名文件正在由其他设备上传，请重试");
+}
+
+// 已有对象跳过 R2 PUT，但仍校验本次请求体。不能仅凭请求头接受损坏的重传。
+async function verifyRepeatedBody(body, size, digest) {
+  const DigestStream = globalThis.crypto?.DigestStream || globalThis.DigestStream;
+  const hasher = new DigestStream("SHA-256");
+  hasher.digest.catch(() => {});
+  const fixed = new FixedLengthStream(size);
+  await Promise.all([body.pipeTo(fixed.writable), fixed.readable.pipeTo(hasher)]);
+  const hash = new Uint8Array(await hasher.digest);
+  const actual = Array.from(hash, byte => byte.toString(16).padStart(2, "0")).join("");
+  if (actual !== digest) throw problem(400, "内容与声明的 SHA-256 不一致");
+}
+
+async function putObjectStreaming(request, env, spec, digest, size) {
+  const [{key, existing}] = await Promise.all([resolveObjectKey(env, spec, digest), checkMaintenance(env)]);
+  const source = request.body;
+  let fixed;
+  try {
+    if (existing) {
+      if (existing.size !== size) throw problem(400, "相同摘要的文件长度不一致");
+      await verifyRepeatedBody(source, size, digest);
+      return objectSaved(request, env, spec, key, digest, size);
+    }
+    fixed = new FixedLengthStream(size);
+    const pump = source.pipeTo(fixed.writable);
+    pump.catch(() => {}); // R2 拒收时会取消管道。
+    const saved = await env.ASSETS.put(key, fixed.readable, {
+      onlyIf: {etagDoesNotMatch:"*"}, sha256: digest,
+      httpMetadata:{contentType:contentType(spec)}, customMetadata:{sha256:digest}
+    });
+    // 另一台设备先写入，不能确认本次请求体已完整校验。重试后按内容复用或另存。
+    if (!saved) throw problem(409, "同名文件正在由其他设备上传，请重试");
+    await pump;
+    if (saved.size !== size) throw problem(502, "存储返回的文件长度不一致，请重试");
+    return objectSaved(request, env, spec, key, digest, size);
+  } catch (error) {
+    // 条件写失败时 R2 可能根本没有读，取消 read 端，无需等待挂起的 write。
+    if (fixed && !fixed.readable.locked) fixed.readable.cancel(error).catch(() => {});
+    if (!source.locked) source.cancel(error).catch(() => {});
+    if (/\(10037\)|SHA-?256 checksum/i.test(error.message)) throw problem(400, "内容与声明的 SHA-256 不一致");
+    if (/FixedLengthStream|length mismatch|超过声明长度|与声明不一致/i.test(error.message)) {
       throw problem(400, `上传内容的实际字节数与声明不一致（声明 ${size}）`);
     }
     throw error;
   }
-  let actual = digest;
-  if (saved) {
-    await pump.catch(() => {});
-    if (hasher) {
-      // 字节已经全部交给 R2，摘要分支只剩收尾，正常几毫秒内就有结果；
-      // 万一被上游异常卡住，也不能让请求一直挂着——超时后退回声明的摘要。
-      try { actual = hexFromBytes(await Promise.race([hasher.digest, new Promise(resolve => setTimeout(() => resolve(null), 5000))]) ?? new ArrayBuffer(0)) || digest; }
-      catch { actual = digest; }
-      if (actual !== digest) { await env.ASSETS.delete(candidate); return json({error: "内容与声明的 SHA-256 不一致", actual}, 400, request, env); }
-    }
-  }
-  if (saved === null) {
-    // 条件写入没成功（同名对象已存在）时 R2 不读这段流，这里主动放掉：
-    // 剩余字节既不进内存，也不让上游连接挂在那里。
-    await releaseBody(problem(409, "同名文件正在由其他设备上传"));
-    await pump.catch(() => {});
-    // 极少数并发竞态：另一台设备刚好写下同名对象且内容不同 → 让客户端重试，
-    // 重试时 resolveObjectKey 会看到新对象并自动加 -2/-3 后缀。
-    const existing = await env.ASSETS.head(candidate);
-    const same = existing && existing.customMetadata?.sha256 === digest;
-    if (!same) throw problem(409, "同名文件正在由其他设备上传，请重试");
-    return json({ok: true, key: candidate, filename: candidate.slice(spec.kind.length + 1), sha256: digest,
-      bytes: Number(existing.size) || 0}, 201, request, env);
-  }
-  const total = Number(saved.size) || bytes || size;
-  return json({ok: true, key: candidate, filename: candidate.slice(spec.kind.length + 1), sha256: digest, bytes: total}, 201, request, env);
 }
-// A readable key is not unique on its own: two themes can share a name, and a
-// re-compressed pack must not silently replace the previous one. Reuse the
-// existing object when the bytes are identical, otherwise suffix -2, -3 ...
+
+// 后缀也必须计入 objectLabel 的 80 字符上限，否则下载时会被截回原名，读到另一个文件。
 async function resolveObjectKey(env, spec, digest) {
-  if (spec.sha) return spec.key;
-  const head = key => (typeof env.ASSETS.head === "function" ? env.ASSETS.head(key) : env.ASSETS.get(key));
-  for (let index = 1; index <= 40; index++) {
-    const key = `${spec.kind}/${index === 1 ? spec.label : `${spec.label}-${index}`}.${spec.ext}`;
-    const existing = await head(key);
-    if (!existing) return key;
-    if (existing.customMetadata?.sha256 === digest) return key;
+  for (let index = 1; index <= 41; index++) {
+    const suffix = index === 41 ? "-" + digest.slice(0,16) : "-" + index;
+    const prefix = spec.label.slice(0,80 - suffix.length).replace(/[\uD800-\uDBFF]$/, "");
+    const key = index === 1 ? spec.key : `${spec.kind}/${prefix}${suffix}.${spec.ext}`;
+    const existing = await env.ASSETS.head(key);
+    if (!existing || existing.customMetadata?.sha256 === digest) return {key, existing};
+    if (spec.sha) throw problem(409, "已有文件与路径摘要冲突，已保留原文件");
   }
-  return `${spec.kind}/${spec.label}-${Date.now()}.${spec.ext}`;
+  throw problem(409, "同名文件过多，请更改文件名后重试");
 }
 
 async function getObject(request, env, spec) {
@@ -1652,13 +1645,18 @@ async function baiduWriteToken(env, token) {
   await env.ASSETS.put(BAIDU_OAUTH_KEY, JSON.stringify(token), {httpMetadata: {contentType: "application/json"}});
 }
 async function baiduFetch(url, options, fetchImpl, timeoutMs = 45000) {
-  const response = await fetchImpl(url, {...options, signal: AbortSignal.timeout(timeoutMs)});
-  return response;
+  try { return await fetchImpl(url, {...options, signal: AbortSignal.timeout(timeoutMs)}); }
+  catch (error) {
+    // 不将带令牌的上游 URL 或原始异常交给浏览器。
+    const timeout = /timeout|abort/i.test(error?.name || "");
+    throw problem(timeout ? 504 : 502, timeout ? "百度网盘响应超时，请稍后重试" : "百度网盘连接中断，请稍后重试");
+  }
 }
 async function baiduResponseJson(response, label) {
   const text = await response.text();
   let data;
-  try { data = JSON.parse(text); } catch { throw problem(502, `${label} 返回非 JSON：${text.slice(0, 160)}`); }
+  try { data = JSON.parse(text); } catch { throw problem(502, `${label}返回异常（HTTP ${response.status}），请稍后重试`); }
+  if (!data || typeof data !== "object") throw problem(502, `${label}未返回有效数据`);
   const errno = Number(data.errno ?? data.error_code ?? 0);
   if (!response.ok || errno !== 0) {
     // 3 = Unsupported open api：实测最常见原因是 access_token 放进了表单体，
@@ -1714,7 +1712,7 @@ async function baiduRemoteDir(env, request, accessToken, fetchImpl, folderOverri
   // 于是自定义目录被静默忽略、原包全落回默认目录。两处都认，体里的优先。
   const explicit = String(folderOverride || "").trim().replace(/^\/+|\/+$/g, "");
   const folder = explicit || baiduBackupFolder(request);
-  if (/[\/\\]/.test(folder)) throw problem(400, "备份目录不能包含斜杠");
+  if (/[\/\\]/.test(folder) || /^\.{1,2}$/.test(folder)) throw problem(400, "备份目录无效");
   return `/apps/${appName}/${folder.slice(0, 120)}`;
 }
 // 百度 precreate 带 autoinit=1，create 文件时会自动把整条目录链建出来。
@@ -1768,7 +1766,7 @@ function parseBaiduIndex(text) {
       const size = Number(item?.size);
       if (!name || !Number.isFinite(size)) continue;
       files[name] = {size, fs_id: String(item.fs_id || ""), at: Number(item.at) || 0,
-        sha: /^[a-f0-9]{64}$/.test(String(item.sha || "")) ? String(item.sha) : ""};
+        ...baiduIdentity(item)};
     }
     data.dirs[dir] = {refreshed_at: Number(entry.refreshed_at) || 0, truncated: Boolean(entry.truncated), files};
   }
@@ -1846,7 +1844,7 @@ async function baiduIndexRefresh(env, dir, accessToken, fetchImpl, {onItem} = {}
     for (const item of list) {
       if (!item || Number(item.isdir) !== 0) continue;
       const name = String(item.server_filename || String(item.path || "").split("/").pop() || "");
-      if (name) listed[name] = {size: Number(item.size) || 0, fs_id: String(item.fs_id || ""), at: startedAt};
+      if (name) listed[name] = {...(item.md5 ? {remoteMd5: String(item.md5).toLowerCase()} : {}), size: Number(item.size) || 0, fs_id: String(item.fs_id || ""), at: startedAt};
     }
     if (!list.length || !data?.has_more) break;
     if (page === 19) truncated = true;
@@ -1859,24 +1857,37 @@ async function baiduIndexRefresh(env, dir, accessToken, fetchImpl, {onItem} = {}
     const entry = next.dirs[dir] || {refreshed_at: 0, truncated: false, files: {}};
     const keep = {};
     for (const [name, item] of Object.entries(entry.files || {})) if (Number(item.at) > startedAt) keep[name] = item;
-    // 百度目录不带 SHA-256，但旧清单里记着：同名同大小就沿用它，
-    // 别把「按内容比对」的依据翻一次目录就丢了。
+    // Renames in the same folder preserve the Baidu file ID. Carry locally
+    // verified digests only if the existing identity checks still agree.
+    const byId = new Map(Object.values(entry.files || {}).filter(item=>item.fs_id).map(item=>[item.fs_id,item]));
+    // 重建清单时要验证文件身份。重名重传或替换后，旧内容的摘要不能移植给新文件。
     for (const [name, item] of Object.entries(listed)) {
-      const previous = entry.files?.[name];
-      if (previous?.sha && Number(previous.size) === Number(item.size)) item.sha = previous.sha;
+      const previous = byId.get(item.fs_id);
+      if (item.fs_id && previous?.fs_id === item.fs_id && previous.size === item.size &&
+          (!previous.remoteMd5 || !item.remoteMd5 || previous.remoteMd5 === item.remoteMd5)) {
+        listed[name] = {...previous, ...item};
+      }
     }
-    next.dirs[dir] = {refreshed_at: startedAt, truncated, files: {...keep, ...listed}};
+    next.dirs[dir] = {refreshed_at: startedAt, truncated, files: {...listed, ...keep}};
     return true;
   });
   return saved?.dirs?.[dir] || {refreshed_at: startedAt, truncated, files: listed};
 }
-// 上传/创建成功后把自己写进清单，紧接着的重复查询不必再回头问百度。
-// sha256 就是这次上传内容的校验值：以后同名同大小还要再看一眼 sha 才敢复用。
+// 只存有依据的摘要。remoteMd5 是百度秒传码，不能用它反推本地文件 MD5。
+function baiduIdentity(item) {
+  const identity = {};
+  if (/^[a-f0-9]{64}$/.test(item.sha)) identity.sha = item.sha;
+  if (/^[a-f0-9]{32}$/.test(item.md5)) identity.md5 = item.md5;
+  if (/^[a-f0-9]{64}$/.test(item.blockKey)) identity.blockKey = item.blockKey;
+  if (item.remoteMd5) identity.remoteMd5 = item.remoteMd5;
+  if (item.renameFrom) identity.renameFrom = item.renameFrom;
+  return identity;
+}
 async function baiduRememberFile(env, dir, name, item) {
   if (!dir || !name) return;
   const at = Date.now(), sha = String(item?.sha256 || "").toLowerCase();
   const entry = {size: Number(item?.size) || 0, fs_id: String(item?.fs_id || ""), at,
-    sha: /^[a-f0-9]{64}$/.test(sha) ? sha : ""};
+    sha: /^[a-f0-9]{64}$/.test(sha) ? sha : "", ...baiduIdentity(item)};
   await saveBaiduIndex(env, next => {
     const current = next.dirs[dir] || {refreshed_at: 0, truncated: false, files: {}};
     next.dirs[dir] = {...current, files: {...current.files, [name]: entry}};
@@ -1884,12 +1895,19 @@ async function baiduRememberFile(env, dir, name, item) {
   });
 }
 function baiduIndexEntry(dir, name, found) {
-  return found ? {path: `${dir}/${name}`, server_filename: name, isdir: 0, size: found.size, fs_id: found.fs_id, sha256: found.sha || ""} : null;
+  return found ? {path: `${dir}/${name}`, server_filename: name, isdir: 0, size: found.size,
+    fs_id: found.fs_id, sha256: found.sha || "", md5: found.md5 || "", remoteMd5: found.remoteMd5 || ""} : null;
 }
-// 查重：只比对 R2 里那份清单。清单缺失或超过一天才翻一次目录，之后不论多少条主题
-// 都直接用这份记录。判定依据是「同名 + 同大小 + 同 sha256」；清单里没记 sha 的
-// 旧条目退回按大小比（与改造前一致）。
-async function baiduFindFile(env, dir, name, accessToken, fetchImpl, {size = 0, sha256 = ""} = {}) {
+function baiduContentMatches(found, {size, sha256, md5, blockKey}) {
+  if (!found?.fs_id || found.size !== size || Date.now() - found.at > BAIDU_INDEX_TRUST_MS) return false;
+  const wanted = String(sha256 || "").toLowerCase();
+  if (found.sha && found.sha !== wanted && wanted) return false;
+  if (found.md5 && md5 && found.md5 !== md5) return false;
+  // 对旧版 finish 未带整包 MD5 的请求，用整份有序分片清单的签名去重。
+  return Boolean((wanted && found.sha === wanted) || (md5 && found.md5 === md5) ||
+    (blockKey && found.blockKey === blockKey));
+}
+async function baiduFindFile(env, dir, name, accessToken, fetchImpl, expected) {
   const memo = await loadBaiduIndex(env);
   let entry = memo.data.dirs[dir];
   if (!entry || Date.now() - Number(entry.refreshed_at || 0) > BAIDU_INDEX_FRESH_MS) {
@@ -1897,13 +1915,20 @@ async function baiduFindFile(env, dir, name, accessToken, fetchImpl, {size = 0, 
     catch (error) { if (!entry) throw error; }
   }
   const found = entry?.files?.[name];
-  if (!found) return null;
-  if (size && Number(found.size) !== Number(size)) return null;
-  // 同名同大小但 sha 对不上：内容不是这一份，不能当成「已备份」。
-  const wanted = String(sha256 || "").toLowerCase();
-  if (/^[a-f0-9]{64}$/.test(wanted) && found.sha && found.sha !== wanted) return null;
-  if (Date.now() - Number(found.at || 0) > BAIDU_INDEX_TRUST_MS) return null;
-  return baiduIndexEntry(dir, name, found);
+  if (baiduContentMatches(found, expected)) return baiduIndexEntry(dir, name, found);
+  // 目录在多台设备并发操作时可能由网盘自动改名，重试应返回实际路径。
+  if (entry?.files) {
+    for (const current in entry.files) {
+      const renamed = entry.files[current];
+      // A different name can reuse a verified original in this folder.
+      // Never treat an opaque list MD5 or just a size as a content match.
+      const identical = expected.matchContent && expected.sha256 && expected.md5 &&
+        renamed.sha === expected.sha256 && renamed.md5 === expected.md5 && /\.red$/i.test(current);
+      if ((identical || renamed.renameFrom === name) && baiduContentMatches(renamed, expected))
+        return baiduIndexEntry(dir, current, renamed);
+    }
+  }
+  return null;
 }
 // 不管大小、也不管内容：只回答「这个名字在网盘里占着没有」，用来判断要不要改名。
 async function baiduFileExists(env, dir, name, accessToken, fetchImpl) {
@@ -1929,17 +1954,27 @@ function baiduForm(fields) {
   for (const [key, value] of Object.entries(fields)) if (value !== undefined && value !== null) body.set(key, String(value));
   return body;
 }
-async function baiduSaveResult(env, source, result, error, md5) {
-  if (!source) return null;
+async function baiduSaveResult(env, themeId, result, error, md5) {
+  if (result && (!result.verified || !result.key || !(result.fs_id || result.fileId) ||
+      !Number.isSafeInteger(result.bytes) || result.bytes < 1)) {
+    throw problem(422, "百度备份回执不完整，已保留本机原包");
+  }
   return mutateLibraryIndex(env, async data => {
-    // 只按稳定的 kind+id 定位当前版本。旧实现还要求 original_url 与写回前读到的
-    // source 完全一致：并发批次里记录被别的写操作换过版本（或原包从 R2 迁到网盘），
-    // 这里就返回 null → 前端拿到 409「记录已变更」→ 明明上传成功却显示未备份。
-    const index = data.records.findIndex(item => item.kind === "theme" && String(item.id) === String(source.id));
-    if (index < 0) return null;
+    // 与写入使用同一份索引，ETag 冲突重试时再次确认原包未被替换。
+    const index = data.records.findIndex(item => item.kind === "theme" && String(item.id) === themeId);
+    if (index < 0) throw problem(404, "主题记录不存在");
     const current = data.records[index];
-    // 已经备份成功时，任何补记/重试都不能把已写入的 key 抹掉。
-    const saved = result && result.ok ? result : current.original_baidu?.key ? current.original_baidu : null;
+    const originalSha = String(current.original_sha256 || "").toLowerCase();
+    if ((current.original_md5 && String(current.original_md5).toLowerCase() !== md5) ||
+        (result && ((current.original_size && Number(current.original_size) !== result.bytes) ||
+         (/^[a-f0-9]{64}$/.test(originalSha) && String(result.sha256 || "").toLowerCase() !== originalSha)))) {
+      throw problem(409, "原包内容与当前主题不符，未覆盖已有备份");
+    }
+    const previous = current.original_baidu;
+    if (previous?.key && (!result || (previous.verified && previous.key === result.key &&
+        String(previous.fs_id || previous.fileId) === String(result.fs_id || result.fileId) &&
+        previous.sha256 === result.sha256 && previous.bytes === result.bytes))) return {[unchangedIndex]:current};
+    const saved = result || null;
     const updated = {...current, original_md5: md5 || current.original_md5 || "", original_baidu: saved,
       original_baidu_error: saved ? "" : error || "", updated_at: new Date().toISOString()};
     delete updated.record_sha256;
@@ -1953,31 +1988,45 @@ function baiduWriteRoute(request, env, label) {
   if (!checkWriteToken(request, env)) return json({error: `${label}需要 SYNC_WRITE_TOKEN`}, 401, request, env, {"WWW-Authenticate": "Bearer"});
   return null;
 }
-// 原包上传拆成 begin / part / finish 三步。整包一次性 POST 给 Worker 时，Worker 要
-// 同时持有整包字节与分片 Blob 副本，40MB+ 原包很容易撞上 Workers 的内存上限——平台
-// 直接返回一条没有正文的 503，前端只能显示「百度上传失败（HTTP 503）」；而且浏览器 →
-// Cloudflare → 百度两段串行，速度被最长的一段拖住。拆成 4MB 分片后每段都是独立请求，
-// 双段同时 4 路并行，既不会撑爆内存，也快得多。
-async function baiduPrecreateUpload(env, request, {name, size, md5, sha256, blocks, folder}, fetchImpl) {
+function baiduValidPath(env, path) {
+  const parts = path.split("/");
+  return parts.length === 5 && parts[0] === "" && parts[1] === "apps" &&
+    (!env.BAIDU_APP_NAME || parts[2] === String(env.BAIDU_APP_NAME).trim()) &&
+    parts.slice(2).every(part => part && !/^\.{1,2}$|[\\\x00-\x1f]/.test(part));
+}
+async function baiduBlockKey(blocks) {
+  return digestHex(new TextEncoder().encode(blocks.join("")));
+}
+function baiduValidateManifest(size, blocks, md5, sha256) {
+  if (!Number.isSafeInteger(size) || size <= 0) throw problem(400, "原包长度无效");
+  const expected = Math.ceil(size / BAIDU_BLOCK_SIZE);
+  if (!Array.isArray(blocks) || blocks.length !== expected || !blocks.every(v => /^[a-f0-9]{32}$/.test(v)))
+    throw problem(400, `分片校验值数量应为 ${expected}，请重新校验原包`);
+  if ((md5 && !/^[a-f0-9]{32}$/.test(md5)) || (sha256 && !/^[a-f0-9]{64}$/.test(sha256)))
+    throw problem(400, "原包校验值格式无效");
+  if (expected === 1 && md5 && md5 !== blocks[0]) throw problem(422, "单片 MD5 与原包不符");
+}
+async function baiduPrecreateUpload(env, request, {name, size, md5, sha256, blocks, folder, sliceMd5, matchContent}, fetchImpl) {
+  baiduValidateManifest(size, blocks, md5, sha256);
+  if (!md5 || (sliceMd5 && !/^[a-f0-9]{32}$/.test(sliceMd5))) throw problem(400, "MD5 无效");
   let accessToken = await baiduAccessToken(env, fetchImpl);
-  const dir = await baiduRemoteDir(env, request, accessToken, fetchImpl, folder), path = `${dir}/${name}`;
-  await baiduEnsureDir(dir, accessToken, fetchImpl);
-  const digest = String(sha256 || "").toLowerCase();
-  // 比对内容而不是名字：同名 + 同大小 + 同 sha256 才算「已经备份过」。
-  // 命中时一个百度请求都不发。
-  const found = await baiduFindFile(env, dir, name, accessToken, fetchImpl, {size, sha256: digest});
-  if (found && Number(found.size) === size) return {reused: true, accessToken, dir, path: found.path, item: found};
-  // 同名但内容不同（重新导出的同名主题）：绝不覆盖网盘里已有的原包，
-  // 换成带 MD5 短码的名字；这个新名字若也已是同一份内容，同样直接复用。
-  let target = name;
-  if (await baiduFileExists(env, dir, name, accessToken, fetchImpl)) target = `${name.replace(/\.red$/i, "")}-${md5.slice(0, 8)}.red`;
-  const targetPath = `${dir}/${target}`;
-  if (target !== name) {
-    const alt = await baiduFindFile(env, dir, target, accessToken, fetchImpl, {size, sha256: digest});
-    if (alt && Number(alt.size) === size) return {reused: true, accessToken, dir, path: alt.path, item: alt};
+  const dir = await baiduRemoteDir(env, request, accessToken, fetchImpl, folder);
+  if (!baiduValidPath(env, `${dir}/${name}`)) throw problem(400, "备份路径无效");
+  const expected = {size, sha256, md5, matchContent:matchContent===true};
+  if (!sha256) expected.blockKey = await baiduBlockKey(blocks);
+  const base = name.replace(/\.red$/i, "");
+  let targetPath;
+  for (const candidate of [name, `${base}-${md5.slice(0, 8)}.red`, `${base}-${sha256 || md5}.red`]) {
+    const found = await baiduFindFile(env, dir, candidate, accessToken, fetchImpl, expected);
+    if (found) return {reused: true, accessToken, dir, path: found.path, item: found, reuseMode:"indexed"};
+    if (!await baiduFileExists(env, dir, candidate, accessToken, fetchImpl)) {
+      targetPath = `${dir}/${candidate}`;
+      break;
+    }
   }
+  if (!targetPath) throw problem(409, "备份文件名冲突，已保留网盘里的原文件");
   const fields = {path: targetPath, size: String(size), isdir: "0", block_list: JSON.stringify(blocks), rtype: "2",
-    autoinit: "1", "content-md5": md5, local_ctime: Math.floor(Date.now() / 1000), local_mtime: Math.floor(Date.now() / 1000)};
+    autoinit: "1", "content-md5": md5, "slice-md5": sliceMd5 || (size <= 256 * 1024 ? md5 : undefined), local_ctime: Math.floor(Date.now() / 1000), local_mtime: Math.floor(Date.now() / 1000)};
   const precreateUrl = token => `${BAIDU_FILE_API}?${new URLSearchParams({method: "precreate", access_token: token})}`;
   const post = token => baiduFetch(precreateUrl(token), {method: "POST", headers: {"User-Agent": "pan.baidu.com", "Content-Type": "application/x-www-form-urlencoded"}, body: baiduForm(fields)}, fetchImpl)
     .then(response => baiduResponseJson(response, "百度预上传"));
@@ -1990,37 +2039,51 @@ async function baiduPrecreateUpload(env, request, {name, size, md5, sha256, bloc
     accessToken = await baiduAccessToken(env, fetchImpl, true);
     precreate = await post(accessToken);
   }
+  // 秒传直接在预创建阶段完成，uploadid 可以为空，继续 create 反而可能重复创建。
+  if (Number(precreate.return_type) === 2) {
+    const item = await baiduAcceptFile(env, precreate.info || precreate, {path: targetPath, size, sha256, md5, blocks});
+    return {reused: true, accessToken, dir, path: item.path, item, returnType: 2};
+  }
   const uploadid = String(precreate.uploadid || "");
   if (!uploadid) throw problem(502, "百度预上传未返回 uploadid");
-  return {reused: false, accessToken, dir, path: targetPath, uploadid, returnType: Number(precreate.return_type) || 0};
+  // block_list 是缺失分片的零基序号，顺序和数量都不能作为本地分片表。
+  // 老网关不返回或返回重复序号时保留全量上传兼容性。
+  const missing = precreate.block_list;
+  const pendingParts = Array.isArray(missing) && new Set(missing).size === missing.length &&
+    missing.every(i => Number.isInteger(i) && i >= 0 && i < blocks.length) ? missing : blocks.map((_, i) => i);
+  return {reused: false, accessToken, dir, path: targetPath, uploadid, pendingParts, returnType: Number(precreate.return_type) || 0};
 }
-async function baiduUploadChunk({accessToken, path, name, uploadid, partseq, bytes, fetchImpl}) {
+async function baiduUploadChunk({accessToken, path, name, uploadid, partseq, bytes, expectedMd5, fetchImpl}) {
   const query = new URLSearchParams({method: "upload", access_token: accessToken, type: "tmpfile", path, uploadid, partseq: String(partseq)});
   const label = `百度分片上传 ${partseq + 1}`;
-  let lastError = null;
-  // 分片是独立请求，百度在高峰期会回 503/429/408；重试一片比整包重传便宜得多。
+  // 单次请求共用同一片；三次上游尝试连同退避必须短于浏览器的 120 秒预算。
+  const form = new FormData();
+  form.set("file", bytes instanceof Blob ? bytes : new Blob([bytes], {type: "application/octet-stream"}), name);
   for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt) await new Promise(resolve => setTimeout(resolve, 400 * attempt + Math.random() * 200));
     let response, text;
     try {
-      const form = new FormData();
-      form.set("file", new Blob([bytes], {type: "application/octet-stream"}), name);
-      response = await baiduFetch(`${BAIDU_UPLOAD_API}?${query}`, {method: "POST", headers: {"User-Agent": "pan.baidu.com"}, body: form}, fetchImpl, 60000);
+      response = await baiduFetch(`${BAIDU_UPLOAD_API}?${query}`, {method: "POST", headers: {"User-Agent": "pan.baidu.com"}, body: form}, fetchImpl, 32000);
       text = await response.text();
     } catch (error) {
-      lastError = error instanceof Error ? error : new Error(String(error));
-      await new Promise(resolve => setTimeout(resolve, 400 * (attempt + 1) + Math.random() * 200));
+      if (attempt === 2) throw problem(error.status || 502, `${label}失败，${error.status === 504 ? "百度响应超时" : "网络连接中断"}`);
       continue;
     }
     let data = null;
     try { data = JSON.parse(text); } catch {}
     const errno = Number(data?.errno ?? data?.error_code ?? 0);
-    if (response.ok && data && errno === 0) return data;
-    lastError = problem(502, `${label}失败（${errno || response.status}）：${String(data?.error_msg || data?.error_description || text.slice(0, 160))}`);
-    // 只有平台/网盘侧的瞬时故障才值得重试；业务错误（参数、权限、目录）重试无用。
-    if (!(response.status >= 500 || response.status === 429 || response.status === 408 || errno === -1 || errno === -3)) throw lastError;
-    await new Promise(resolve => setTimeout(resolve, 400 * (attempt + 1) + Math.random() * 200));
+    if (response.ok && data && errno === 0) {
+      const md5 = String(data.md5 || "").toLowerCase();
+      if (!/^[a-f0-9]{32}$/.test(md5) || (expectedMd5 && md5 !== expectedMd5))
+        throw problem(422, `${label}的 MD5 校验失败，原包已保留`);
+      return {md5};
+    }
+    const transient = response.status >= 500 || [429, 408].includes(response.status) || [-1, -3].includes(errno) || !data;
+    if (!transient || attempt === 2) {
+      const reason = String(data?.error_msg || data?.error_description || (data ? "上游拒绝此分片" : "上游返回异常")).slice(0, 160);
+      throw problem(transient ? 502 : 422, `${label}失败（${errno || response.status}）：${reason}`);
+    }
   }
-  throw lastError || problem(502, `${label}失败`);
 }
 async function baiduCreateFile({accessToken, path, size, uploadid, blocks, fetchImpl}) {
   const fields = {path, size: String(size), isdir: "0", block_list: JSON.stringify(blocks), uploadid, rtype: "2",
@@ -2028,28 +2091,71 @@ async function baiduCreateFile({accessToken, path, size, uploadid, blocks, fetch
   const query = new URLSearchParams({method: "create", access_token: accessToken});
   return baiduResponseJson(await baiduFetch(`${BAIDU_FILE_API}?${query}`, {method: "POST", headers: {"User-Agent": "pan.baidu.com", "Content-Type": "application/x-www-form-urlencoded"}, body: baiduForm(fields)}, fetchImpl), "百度创建文件");
 }
-// create 是幂等的（同一 uploadid + rtype=2 不会覆盖同名文件），但「重发一次」可能
-// 收到「文件已存在」：那说明上一次其实建成了、只是响应丢了。这时查一次目录，
-// 大小对得上就当成功，别让用户因为一条丢掉的响应重传几十 MB。
-async function baiduCreateFileIdempotent(env, {accessToken, path, size, sha256, uploadid, blocks, fetchImpl}) {
-  const dir = path.slice(0, path.lastIndexOf("/")) || "/apps";
-  const name = path.split("/").pop() || "";
-  try {
-    const created = await baiduCreateFile({accessToken, path, size, uploadid, blocks, fetchImpl});
-    // 新文件立刻进 R2 清单（含内容 SHA256）：同批后续的查重和下一台设备都不用再翻目录。
-    await baiduRememberFile(env, dir, name, {size, sha256, fs_id: String(created?.fs_id || "")});
-    return created;
-  } catch (error) {
-    if (!/已存在|31061|31062|31358|conflict/i.test(error?.message || "")) throw error;
-    const found = await baiduFindFileFresh(env, dir, name, accessToken, fetchImpl);
-    if (found && Number(found.size) === Number(size)) {
-      // 救回来的这份就是本次上传的内容（同 uploadid、同 rtype=2 才可能撞「已存在」），
-      // 顺手把 sha 记进清单，下次查重不用再问百度。
-      await baiduRememberFile(env, dir, name, {size, sha256, fs_id: String(found.fs_id || "")});
-      return {path: String(found.path || path), fs_id: String(found.fs_id || ""), recovered: true};
-    }
-    throw error;
+async function baiduAcceptFile(env, item, {path, size, sha256, md5, blocks}) {
+  const dir = path.slice(0, path.lastIndexOf("/"));
+  const actual = String(item?.path || path);
+  if (!item?.fs_id || Number(item.isdir) === 1 || Number(item.size) !== size ||
+      !baiduValidPath(env, actual) || actual.slice(0, actual.lastIndexOf("/")) !== dir) {
+    throw problem(422, "百度回执缺少文件 ID，或路径、大小与原包不符，未确认备份");
   }
+  // 百度普通 md5 可能是专用秒传码，只有明确的内容摘要才可用来拒绝合并。
+  if ((md5 && item.content_md5 && String(item.content_md5).toLowerCase() !== md5) ||
+      (sha256 && item.sha256 && String(item.sha256).toLowerCase() !== sha256)) {
+    throw problem(422, "百度回执与原包摘要不一致，未确认备份");
+  }
+  const fs_id = String(item.fs_id);
+  await baiduRememberFile(env, dir, actual.split("/").pop(), {size, sha256, fs_id, md5,
+    blockKey: !md5 ? await baiduBlockKey(blocks) : undefined,
+    renameFrom: actual !== path ? path.split("/").pop() : undefined});
+  return {path: actual, fs_id, size};
+}
+async function baiduCreateFileIdempotent(env, params) {
+  const {accessToken, path, size, sha256, md5, blocks, fetchImpl} = params;
+  const dir = path.slice(0, path.lastIndexOf("/")), name = path.split("/").pop();
+  // Worker 已写入清单但响应丢失时，直接返回原回执。不同内容始终交给百度校验分片表。
+  const known = await baiduFindFile(env, dir, name, accessToken, fetchImpl, {size, sha256, md5});
+  if (known) return known;
+  let created;
+  try { created = await baiduCreateFile(params); }
+  catch (error) {
+    const conflict = /已存在|31061|31062|31358|conflict/i.test(error?.message || "");
+    if (!conflict && error.status < 500) throw error;
+    // 也处理「百度已写入，返回 Worker 前断开」。仅同名同大小不能证明同一份文件。
+    let found;
+    try { found = await baiduFindFileFresh(env, dir, name, accessToken, fetchImpl); }
+    catch { throw error; }
+    if (!found?.fs_id || Number(found.size) !== size ||
+        !(found.sha256 && sha256 ? found.sha256 === sha256 : md5 && (found.md5 === md5 || found.remoteMd5 === md5))) {
+      if (conflict || found) throw problem(409, "网盘存在同名文件，无法核对内容，已保留原包，请重试");
+      throw error;
+    }
+    created = found;
+  }
+  return baiduAcceptFile(env, created, params);
+}
+async function baiduReadPart(request, expectedSize) {
+  const length = Number(request.headers.get("Content-Length"));
+  if (length > BAIDU_BLOCK_SIZE) throw problem(400, "分片超过 4 MB 上限");
+  if (length && expectedSize && length !== expectedSize) throw problem(400, "分片长度与原包不一致");
+  if (!request.body) throw problem(400, "分片内容为空");
+  // 请求没有可信的 Content-Length 时也不能把任意大正文整块装进内存。
+  const reader = request.body.getReader(), chunks = [];
+  let count = 0;
+  try {
+    while (true) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      count += value.byteLength;
+      if (count > BAIDU_BLOCK_SIZE) {
+        reader.cancel().catch(() => {});
+        throw problem(400, "分片超过 4 MB 上限");
+      }
+      chunks.push(value);
+    }
+  } finally { reader.releaseLock(); }
+  if (!count || (expectedSize && count !== expectedSize) || (length && count !== length))
+    throw problem(400, "分片长度与原包不一致");
+  return new Blob(chunks, {type: "application/octet-stream"});
 }
 async function baiduRoutes(request, env, url, fetchImpl) {
   const path = url.pathname, method = request.method;
@@ -2120,13 +2226,15 @@ async function baiduRoutes(request, env, url, fetchImpl) {
     const accessToken = await baiduAccessToken(env, fetchImpl);
     const dir = await baiduRemoteDir(env, request, accessToken, fetchImpl, String(payload?.folder || ""));
     await baiduEnsureDir(dir, accessToken, fetchImpl);
-    const found = await baiduFileExists(env, dir, name, accessToken, fetchImpl);
     const expected = Number(payload?.size) || 0, expectedSha = String(payload?.sha256 || "").toLowerCase();
-    // 同名同大小但内容不同（重新导出的同名主题）不能算「已备份」，前端会改名再传；
-    // 旧条目没记 sha 时只能按大小判，与改造前一致。
-    const sizeOk = Boolean(found && (!expected || Number(found.size) === expected));
-    const shaOk = Boolean(!expectedSha || !found?.sha256 || found.sha256 === expectedSha);
-    return json({ok: true, path: `${dir}/${name}`, exists: Boolean(found),
+    const expectedMd5 = String(payload?.md5 || "").toLowerCase();
+    const matched = payload.matchContent===true && expectedSha && expectedMd5 && await baiduFindFile(env, dir, name, accessToken, fetchImpl,
+      {size:expected, sha256:expectedSha, md5:expectedMd5, matchContent:true});
+    const found = matched || await baiduFileExists(env, dir, name, accessToken, fetchImpl);
+    const sizeOk = Boolean(found?.fs_id && expected > 0 && Number(found.size) === expected);
+    const shaOk = expectedSha ? found?.sha256 === expectedSha && (!expectedMd5 || !found?.md5 || found.md5 === expectedMd5) :
+      /^[a-f0-9]{32}$/.test(expectedMd5) && found?.md5 === expectedMd5;
+    return json({ok: true, path: found?.path || `${dir}/${name}`, exists: Boolean(found),
       matches: Boolean(sizeOk && shaOk),
       item: found ? {path: found.path, fs_id: String(found.fs_id || ""), size: Number(found.size) || 0, md5: String(found.md5 || ""), sha256: found.sha256 || ""} : null}, 200, request, env);
   }
@@ -2139,16 +2247,16 @@ async function baiduRoutes(request, env, url, fetchImpl) {
     const blocks = Array.isArray(payload?.blocks) ? payload.blocks.map(item => String(item).toLowerCase()) : [];
     if (!name || /[\/\\]/.test(name)) return json({error: "文件名无效"}, 400, request, env);
     if (!/^[a-f0-9]{32}$/.test(md5)) return json({error: "缺少有效的 MD5 校验值"}, 400, request, env);
-    const parts = Math.max(1, Math.ceil(size / BAIDU_BLOCK_SIZE));
-    if (!size || blocks.length !== parts || !blocks.every(item => /^[a-f0-9]{32}$/.test(item))) return json({error: `分片校验值数量应为 ${parts}`}, 400, request, env);
     const folder = String(payload?.folder || "").trim();
-    // sha256 可选（老客户端不发）：有它就按内容比对，没有就退回按名字+大小比。
     const sha256 = String(payload?.sha256 || "").toLowerCase();
-    const prepared = await baiduPrecreateUpload(env, request, {name, size, md5, sha256, blocks, folder}, fetchImpl);
+    const sliceMd5 = String(payload?.sliceMd5 || "").toLowerCase();
+    const prepared = await baiduPrecreateUpload(env, request, {name, size, md5, sha256, blocks, folder, sliceMd5, matchContent:payload.matchContent}, fetchImpl);
     if (prepared.reused) return json({ok: true, provider: "baidu", reused: true, key: prepared.path, path: prepared.path,
-      fs_id: String(prepared.item?.fs_id || ""), bytes: size, md5, uploadid: "", parts: 0, return_type: 0}, 200, request, env);
+      fs_id: String(prepared.item.fs_id), bytes: size, md5, sha256, verified: true, uploadid: "", parts: 0,
+      pendingParts: [], reuseMode: prepared.reuseMode || "rapid", return_type: prepared.returnType || 0}, 200, request, env);
     return json({ok: true, provider: "baidu", reused: false, key: prepared.path, path: prepared.path, bytes: size, md5,
-      uploadid: prepared.uploadid, return_type: prepared.returnType, parts: prepared.returnType === 2 ? 0 : parts}, 200, request, env);
+      uploadid: prepared.uploadid, return_type: prepared.returnType, parts: blocks.length,
+      pendingParts: prepared.pendingParts}, 200, request, env);
   }
   if (path === "/api/backup/baidu/part" && method === "POST") {
     const denied = baiduWriteRoute(request, env, "百度原包备份"); if (denied) return denied;
@@ -2156,14 +2264,17 @@ async function baiduRoutes(request, env, url, fetchImpl) {
     const uploadid = headerText(request.headers.get("X-Baidu-Uploadid")).trim();
     const remotePath = headerText(request.headers.get("X-Baidu-Path")).trim();
     const name = headerText(request.headers.get("X-Baidu-Filename")).trim() || remotePath.split("/").pop() || "part";
-    const partseq = Number(request.headers.get("X-Baidu-Partseq"));
-    if (!uploadid || !remotePath.startsWith("/apps/") || !Number.isInteger(partseq) || partseq < 0) return json({error: "分片参数无效"}, 400, request, env);
-    const bytes = new Uint8Array(await request.arrayBuffer());
-    if (!bytes.length) return json({error: "分片内容为空"}, 400, request, env);
-    if (bytes.length > BAIDU_BLOCK_SIZE) return json({error: "分片超过 4 MB 上限"}, 400, request, env);
+    const index = request.headers.get("X-Baidu-Partseq"), partseq = Number(index);
+    const size = Number(request.headers.get("X-Baidu-Size"));
+    const expectedMd5 = String(request.headers.get("X-Baidu-MD5") || "").toLowerCase();
+    if (!uploadid || !baiduValidPath(env, remotePath) || !index || !Number.isSafeInteger(partseq) || partseq < 0 ||
+        (expectedMd5 && !/^[a-f0-9]{32}$/.test(expectedMd5)) ||
+        (request.headers.has("X-Baidu-Size") && (!Number.isSafeInteger(size) || partseq >= Math.ceil(size / BAIDU_BLOCK_SIZE))))
+      throw problem(400, "分片路径、序号或校验参数无效");
+    const bytes = await baiduReadPart(request, size ? Math.min(BAIDU_BLOCK_SIZE, size - partseq * BAIDU_BLOCK_SIZE) : 0);
     const accessToken = await baiduAccessToken(env, fetchImpl);
-    const uploaded = await baiduUploadChunk({accessToken, path: remotePath, name, uploadid, partseq, bytes, fetchImpl});
-    return json({ok: true, partseq, bytes: bytes.length, md5: String(uploaded.md5 || "")}, 200, request, env);
+    const uploaded = await baiduUploadChunk({accessToken, path: remotePath, name, uploadid, partseq, bytes, expectedMd5, fetchImpl});
+    return json({ok: true, partseq, bytes: bytes.size, md5: uploaded.md5}, 200, request, env);
   }
   if (path === "/api/backup/baidu/finish" && method === "POST") {
     const denied = baiduWriteRoute(request, env, "百度原包备份"); if (denied) return denied;
@@ -2172,10 +2283,11 @@ async function baiduRoutes(request, env, url, fetchImpl) {
     const size = Number(payload?.size), uploadid = String(payload?.uploadid || ""), remotePath = String(payload?.path || "");
     const sha256 = String(payload?.sha256 || "").toLowerCase();
     const blocks = Array.isArray(payload?.blocks) ? payload.blocks.map(item => String(item).toLowerCase()) : [];
-    if (!size || !uploadid || !remotePath.startsWith("/apps/")) return json({error: "上传会话参数无效"}, 400, request, env);
-    if (blocks.length !== Math.max(1, Math.ceil(size / BAIDU_BLOCK_SIZE)) || !blocks.every(item => /^[a-f0-9]{32}$/.test(item))) return json({error: "分片校验值数量不匹配"}, 400, request, env);
+    if (!uploadid || !baiduValidPath(env, remotePath)) throw problem(400, "上传会话参数无效");
+    const md5 = String(payload?.md5 || "").toLowerCase();
+    baiduValidateManifest(size, blocks, md5, sha256);
     const accessToken = await baiduAccessToken(env, fetchImpl);
-    const created = await baiduCreateFileIdempotent(env, {accessToken, path: remotePath, size, sha256, uploadid, blocks, fetchImpl});
+    const created = await baiduCreateFileIdempotent(env, {accessToken, path: remotePath, size, sha256, md5, uploadid, blocks, fetchImpl});
     return json({ok: true, provider: "baidu", key: String(created.path || remotePath), path: String(created.path || remotePath),
       fs_id: String(created.fs_id || ""), bytes: size, sha256, reused: false, verified: Boolean(created.fs_id)}, 200, request, env);
   }
@@ -2190,32 +2302,29 @@ async function baiduRoutes(request, env, url, fetchImpl) {
     try { blocks = JSON.parse(request.headers.get("X-Baidu-Blocks") || "[]"); } catch { return json({error: "分片校验值格式无效"}, 400, request, env); }
     if (!name || /[\/\\]/.test(name)) return json({error: "文件名无效"}, 400, request, env);
     if (!/^[a-f0-9]{32}$/.test(md5)) return json({error: "缺少有效的 MD5 校验值"}, 400, request, env);
+    baiduValidateManifest(size, blocks, md5, sha256);
+    if (size > maxUpload(env) || Number(request.headers.get("Content-Length")) > maxUpload(env))
+      throw problem(413, "原包超出整包上传限制，请刷新页面后使用分片上传");
     const bytes = new Uint8Array(await request.arrayBuffer());
-    if (!bytes.length || bytes.length !== size) return json({error: "原包大小与请求头不一致"}, 400, request, env);
-    const expectedParts = Math.max(1, Math.ceil(size / BAIDU_BLOCK_SIZE));
-    const validBlocks = Array.isArray(blocks) && blocks.length === expectedParts && blocks.every(item => /^[a-f0-9]{32}$/.test(String(item)));
-    if (!validBlocks) return json({error: `分片校验值数量应为 ${expectedParts}`}, 400, request, env);
+    if (bytes.length !== size) throw problem(400, "原包大小与请求头不一致");
+    if (sha256 && await digestHex(bytes) !== sha256) throw problem(422, "原包 SHA-256 校验失败");
     // 旧版客户端（已缓存的 APK / 旧页面）仍走整包上传；内部复用同一套 precreate/分片/create。
     const prepared = await baiduPrecreateUpload(env, request, {name, size, md5, sha256, blocks}, fetchImpl);
     if (prepared.reused) {
       return json({ok: true, provider: "baidu", key: prepared.path, path: prepared.path, fs_id: String(prepared.item?.fs_id || ""), bytes: size, sha256, reused: true, verified: true}, 200, request, env);
     }
-    const uploadedMd5 = [...blocks];
-    if (prepared.returnType !== 2) {
-      // 分片彼此独立，串行上传会把 RTT 累加 N 次；并发 4 片能明显缩短大原包时间。
-      // 结果按下标写回，顺序不影响最终 block_list。
-      let nextPart = 0;
-      const uploadNext = async () => {
-        while (nextPart < expectedParts) {
-          const index = nextPart++;
-          const chunk = bytes.subarray(index * BAIDU_BLOCK_SIZE, Math.min(size, (index + 1) * BAIDU_BLOCK_SIZE));
-          const uploaded = await baiduUploadChunk({accessToken: prepared.accessToken, path: prepared.path, name, uploadid: prepared.uploadid, partseq: index, bytes: chunk, fetchImpl});
-          if (uploaded.md5) uploadedMd5[index] = String(uploaded.md5);
-        }
-      };
-      await Promise.all(Array.from({length: Math.min(4, expectedParts)}, uploadNext));
-    }
-    const created = await baiduCreateFileIdempotent(env, {accessToken: prepared.accessToken, path: prepared.path, size, sha256, uploadid: prepared.uploadid, blocks: uploadedMd5, fetchImpl});
+    let nextPart = 0;
+    const uploadNext = async () => {
+      while (nextPart < prepared.pendingParts.length) {
+        const index = prepared.pendingParts[nextPart++];
+        const chunk = bytes.subarray(index * BAIDU_BLOCK_SIZE, Math.min(size, (index + 1) * BAIDU_BLOCK_SIZE));
+        await baiduUploadChunk({accessToken: prepared.accessToken, path: prepared.path, name, uploadid: prepared.uploadid,
+          partseq: index, bytes: chunk, expectedMd5: blocks[index], fetchImpl});
+      }
+    };
+    await Promise.all(Array.from({length: Math.min(3, prepared.pendingParts.length)}, uploadNext));
+    const created = await baiduCreateFileIdempotent(env, {accessToken: prepared.accessToken, path: prepared.path,
+      size, sha256, md5, uploadid: prepared.uploadid, blocks, fetchImpl});
     return json({ok: true, provider: "baidu", key: String(created.path || prepared.path), path: String(created.path || prepared.path), fs_id: String(created.fs_id || ""), bytes: size, sha256, reused: false, verified: Boolean(created.fs_id)}, 200, request, env);
   }
   if (path === "/api/backup/baidu/result" && method === "POST") {
@@ -2225,9 +2334,7 @@ async function baiduRoutes(request, env, url, fetchImpl) {
     const error = String(payload?.error || "").slice(0, 500);
     const result = payload?.result && typeof payload.result === "object" ? payload.result : null;
     if (!themeId || !/^[a-f0-9]{32}$/.test(md5)) return json({error: "缺少主题 id 或有效的 MD5 校验值"}, 400, request, env);
-    const source = (await latestLibraryRecords(env, "theme")).find(item => String(item.id) === themeId);
-    if (!source) return json({error: "主题记录不存在"}, 404, request, env);
-    const item = await baiduSaveResult(env, source, result?.ok ? result : null, error || (result?.ok ? "" : "百度直连备份未完成"), md5);
+    const item = await baiduSaveResult(env, themeId, result?.ok ? result : null, error || (result?.ok ? "" : "百度直连备份未完成"), md5);
     if (!item) return json({ok: false, error: "备份结果未能写回共享库：记录已变更，请重试"}, 409, request, env);
     return json({ok: true, item}, 200, request, env);
   }

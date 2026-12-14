@@ -109,7 +109,7 @@ const upload = await call('/api/backup/baidu/upload', {method: 'POST', body: pay
   'X-Baidu-Filename': encodeURIComponent('百度备份测试.red'),
   'X-Baidu-Size': String(payload.length),
   'X-Baidu-MD5': md5(payload),
-  'X-Baidu-SHA256': 'a'.repeat(64),
+  'X-Baidu-SHA256': createHash('sha256').update(payload).digest('hex'),
   'X-Baidu-Blocks': JSON.stringify(blocks),
 }});
 assert.equal(upload.status, 200, upload.text);

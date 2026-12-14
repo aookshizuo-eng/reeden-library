@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto';
 // 浏览器端到端：同一批里既有主题又有收藏（SVG），验证「流水线备份」在这条路上
 // 被正确关掉、退回「先全部入库再统一备份」，且不会因此漏备份或重复上传。
 // 为什么必须关：收藏/字体上传会重置同一个进度面板，流水线并行上来会把面板来回抢。
@@ -54,11 +55,11 @@ await p.route('**/api/backup/baidu/begin', route => {
 });
 await p.route('**/api/backup/baidu/part**', route => {
   const headers = route.request().headers();
-  return route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({ok: true, partseq: Number(headers['x-baidu-partseq']), bytes: Buffer.from(route.request().postDataBuffer() || []).length, md5: 'd'.repeat(32)})});
+  return route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({ok: true, partseq: Number(headers['x-baidu-partseq']), bytes: Buffer.from(route.request().postDataBuffer() || []).length, md5: createHash('md5').update(route.request().postDataBuffer()).digest('hex')})});
 });
 await p.route('**/api/backup/baidu/finish', route => {
   const body = JSON.parse(route.request().postData() || '{}'), name = String(body.name || '');
-  return route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({ok: true, provider: 'baidu', key: '/apps/RedGarden/Red-Garden-Backup/' + name, path: '/apps/RedGarden/Red-Garden-Backup/' + name, fs_id: 'fs-' + name, bytes: Number(body.size), verified: true})});
+  return route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({ok: true, provider: 'baidu', key: '/apps/RedGarden/Red-Garden-Backup/' + name, path: '/apps/RedGarden/Red-Garden-Backup/' + name, fs_id: 'fs-' + name, bytes: Number(body.size), sha256: body.sha256, verified: true})});
 });
 await p.route('**/api/backup/baidu/upload', route => { uploads.push('整包上传'); return route.fulfill({status: 500, contentType: 'application/json', body: '{"ok":false,"error":"不应再整包上传"}'}); });
 await p.route('**/api/backup/123/**', route => route.fulfill({status: 500, contentType: 'application/json', body: '{"ok":false,"error":"123 不应被调用"}'}));

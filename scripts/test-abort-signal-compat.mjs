@@ -132,7 +132,7 @@ assert.ok(app.includes("/api/backup/baidu/begin") && app.includes("/api/backup/b
 assert.ok(app.includes("上传原包到百度网盘（${finished}/${parts} 片）"), "分片上传缺少进度显示，大原包会被误认为卡死");
 assert.ok(/chunkSize=4\*1024\*1024/.test(app.replace(/\s+/g, "")), "分片大小必须与 Worker 的 4MB 对齐");
 assert.ok(/constBAIDU_PART_CONCURRENCY=3;/.test(app.replace(/\s+/g, "")), "分片并发档位常量缺失");
-assert.ok(/mapConcurrent\(Array\.from\(\{length:parts\},\(_,index\)=>index\),BAIDU_PART_CONCURRENCY,/.test(app.replace(/\s+/g, "")), "分片并发应走 BAIDU_PART_CONCURRENCY（3 路，Worker 内存受限）");
+assert.ok(/mapConcurrent\(pending,BAIDU_PART_CONCURRENCY,/.test(app.replace(/\s+/g, "")), "分片并发应走 BAIDU_PART_CONCURRENCY（3 路，Worker 内存受限）");
 // 分片在 Worker 侧已有 3 次退避重试，客户端再叠 3 次会把一次限流放大成 9 次 4MB 重传。
 assert.ok(/\{attempts:2\}/.test(app.replace(/\s+/g, "")), "客户端分片重试必须收紧（Worker 已重试过）");
 // finish 必须允许网络重试：Worker 侧 create 幂等，「响应丢了」不该让整条主题白传。
@@ -142,6 +142,6 @@ for (const route of ['"/api/backup/baidu/begin"', '"/api/backup/baidu/part"', '"
 }
 assert.ok(workerApiForSeal.includes("X-Baidu-Path,X-Baidu-Partseq"), "CORS 白名单缺少百度分片头，跨域（APK/GitHub Pages）预检会失败");
 assert.ok(workerApiForSeal.includes("分片超过 4 MB 上限"), "Worker 未限制单分片大小");
-assert.ok(workerApiForSeal.includes("remotePath.startsWith(\"/apps/\")"), "Worker 未限制分片写入路径，可越界写 /apps 之外");
+assert.ok(workerApiForSeal.includes("!baiduValidPath(env, remotePath)") && workerApiForSeal.includes('parts[1] === "apps"'), "Worker 未限制分片写入路径，可越界写 /apps 之外");
 
 console.log("PASS: 旧版 WebView 兼容兜底 + 加密主题重封超时放宽 + 大配置元数据重封 + 原包分片双段直传全部生效。");

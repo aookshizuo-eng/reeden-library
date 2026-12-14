@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto';
 // 真实浏览器回归：首次备份失败 → 刷新页面 → 点「重试备份」必须还能从本机
 // IndexedDB 暂存取到原包字节并上传成功，不能再提示用户重新导入。
 import assert from 'node:assert/strict';
@@ -52,10 +53,10 @@ await p.route('**/api/backup/baidu/begin', async route => {
   const parts = Math.max(1, Math.ceil(Number(body.size) / (4 * 1024 * 1024)));
   return route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({ok: true, provider: 'baidu', reused: false, key: '/apps/RedGarden/Red-Garden-Backup/' + name, path: '/apps/RedGarden/Red-Garden-Backup/' + name, uploadid: 'up-retry', parts, bytes: Number(body.size)})});
 });
-await p.route('**/api/backup/baidu/part**', async route => route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({ok: true, partseq: Number(route.request().headers()['x-baidu-partseq']), bytes: Buffer.from(route.request().postDataBuffer() || []).length, md5: 'e'.repeat(32)})}));
+await p.route('**/api/backup/baidu/part**', async route => route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({ok: true, partseq: Number(route.request().headers()['x-baidu-partseq']), bytes: Buffer.from(route.request().postDataBuffer() || []).length, md5: createHash('md5').update(route.request().postDataBuffer()).digest('hex')})}));
 await p.route('**/api/backup/baidu/finish', async route => {
   const body = JSON.parse(route.request().postData() || '{}');
-  return route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({ok: true, provider: 'baidu', key: '/apps/RedGarden/Red-Garden-Backup/retry.red', path: '/apps/RedGarden/Red-Garden-Backup/retry.red', fs_id: 'fs-retry', bytes: Number(body.size), verified: true})});
+  return route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({ok: true, provider: 'baidu', key: '/apps/RedGarden/Red-Garden-Backup/retry.red', path: '/apps/RedGarden/Red-Garden-Backup/retry.red', fs_id: 'fs-retry', bytes: Number(body.size), sha256: body.sha256, verified: true})});
 });
 await p.route('**/api/backup/123/**', async route => route.fulfill({status: 500, contentType: 'application/json', body: '{"ok":false,"error":"123 不应被调用"}'}));
 const stashCount = () => p.evaluate(async () => {
@@ -71,13 +72,16 @@ try {
   await p.locator('#commitSelectedThemes').click();
   await p.waitForFunction(() => (document.querySelector('#pan123BackupStatus')?.textContent || '').includes('模拟首次上传失败'), {}, {timeout: 45000});
   assert.equal(await stashCount(), 1, '首次失败后原包字节必须落到本机暂存');
-  await p.goto(origin + '/reeden-library/#themes', {waitUntil: 'domcontentloaded'});
+  assert.equal(await p.locator('#retryImportBackups').isVisible(),true);
+  await p.reload();
+  await p.evaluate(()=>location.hash='themes');
   await p.waitForFunction(() => document.querySelector('#apiBaseStatus')?.textContent.includes('已连接共享库'), {}, {timeout: 20000});
   await p.locator('#themeList [data-theme-open]').first().click();
   await p.waitForSelector('#themeDialogBody [data-retry-123]', {state: 'visible', timeout: 10000});
   await p.locator('#themeDialogBody [data-retry-123]').click();
   await p.waitForFunction(() => (document.querySelector('#themeDialogStatus')?.textContent || '').includes('备份成功'), {}, {timeout: 45000});
   assert.equal(begins, 2, '刷新后重试必须真的再上传一次');
+  assert.equal(await p.locator('#localResumePanel').isVisible(),false,'补备份后清除原始恢复行');
   assert.equal(await stashCount(), 0, '备份成功后本机暂存必须清除');
   const record = await p.evaluate(async () => {
     const data = await (await fetch('/api/themes', {headers: {Authorization: 'Bearer test-token'}})).json();

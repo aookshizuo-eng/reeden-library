@@ -46,7 +46,11 @@ export class MemoryR2 {
     if(condition?.etagMatches && previous?.etag!==condition.etagMatches)return null;
     if(condition?.etagDoesNotMatch==='*'&&previous)return null;
     const bytes=typeof data==='string'?new TextEncoder().encode(data):data instanceof ReadableStream?new Uint8Array(await new Response(data).arrayBuffer()):new Uint8Array(data);
-    const item={key,bytes,size:bytes.length,etag:createHash('sha256').update(bytes).digest('hex'),uploaded:new Date(),httpMetadata:options.httpMetadata||{},customMetadata:options.customMetadata||{},get body(){return new Response(bytes).body;},text:async()=>new TextDecoder().decode(bytes)};
+    const digest=createHash('sha256').update(bytes).digest('hex');
+    if(options.sha256 && options.sha256!==digest)throw new Error('put: The SHA-256 checksum did not match (10037)');
+    // Stream consumption yields, so also apply the precondition at commit time.
+    if(condition?.etagDoesNotMatch==='*'&&this.items.has(key))return null;
+    const item={key,bytes,size:bytes.length,etag:digest,uploaded:new Date(),httpMetadata:options.httpMetadata||{},customMetadata:options.customMetadata||{},get body(){return new Response(bytes).body;},text:async()=>new TextDecoder().decode(bytes)};
     this.items.set(key,item);return item;
   }
   async get(key,options={}){

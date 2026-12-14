@@ -11,6 +11,10 @@ export default defineConfig({
   plugins: [tailwindcss(), {
     name: "reeden-static",
     apply: "build",
+    // Start the unbundled controller alongside React. Its execution still waits for the DOM.
+    transformIndexHtml() {
+      return [{tag: "link", attrs: {rel: "modulepreload", href: "./app.js"}, injectTo: "head"}];
+    },
     async buildStart() {
       for (const fileName of staticFiles) {
         const source = await readFile(new URL(`./site/${fileName}`, import.meta.url));
