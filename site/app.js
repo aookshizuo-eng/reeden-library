@@ -1844,7 +1844,7 @@ async function pan123DirectBackup(record,codec,config,inMemoryBytes,context){
   const reused={ok:true,provider:'123pan',key:folder?`${folder}/${fileName}`:fileName,fileId:String(stored.FileId),bytes:bytes.length,sha256,reused:true};
   await persistPan123BackupResult(record,md5,reused);return reused;
 }
-// All files share the same four network slots. One file can use idle slots.
+// Across all backups, limit Baidu to four parts independently of R2.
 const BAIDU_PART_CONCURRENCY=4;
 // A freshly checked buffer can be reused until its last consumer releases it.
 // Reloads, reselected files and R2 fallback downloads are always hashed again.
@@ -1964,11 +1964,11 @@ async function baiduBackupRequest(path,options,timeout,{retryNetwork=true,attemp
   let lastError=null;
   for(let attempt=0;attempt<attempts;attempt++){
     try{
-      // Share the four small-object slots across files. The timeout on
+      // Only Baidu parts compete for these slots. The timeout on
       // chunk uploads tracks inactivity, so a slow moving upload can finish.
       const read=async response=>({response,data:await response.json().catch(()=>({}))});
       const {response,data}=options.onProgress
-        ? await withUploadSlot(async()=>{
+        ? await withBaiduSlot(async()=>{
             options.onProgress(0);
             return read(await uploadRequest(apiUrl(path),options,'百度网盘',timeout));
           })
@@ -2614,16 +2614,24 @@ function objectFileName(sha, extension, label) {
 // 请求共用，几个 40 MB 原包同时进来会把 128 MB 用满，平台不会返回 JSON，而是
 // 直接甩一张 503 的 HTML 错误页，界面就成了「上传失败（503）：<!DOCTYPE html>…」。
 const UPLOAD_SLOTS = 4, HEAVY_UPLOAD_BYTES = 8 * 1024 * 1024;
-let uploadActive=0;const uploadWaiting=[],uploadAttempts=new Set();
-let heavyUploadActive=false;const heavyUploadWaiting=[];
-async function withUploadSlot(action) {
-  if(uploadActive>=UPLOAD_SLOTS)await new Promise(resolve=>uploadWaiting.push(resolve));else uploadActive++;
-  try{return await action();}finally{if(uploadWaiting.length)uploadWaiting.shift()();else uploadActive--;}
+const uploadAttempts=new Set();
+function createUploadQueue(limit) {
+  let active=0;
+  const waiting=[];
+  return async function run(action) {
+    if(active<limit) active++;
+    else await new Promise(resolve=>waiting.push(resolve));
+    try { return await action(); }
+    finally {
+      if(waiting.length) waiting.shift()();
+      else active--;
+    }
+  };
 }
-async function withHeavyUploadSlot(action) {
-  if(heavyUploadActive)await new Promise(resolve=>heavyUploadWaiting.push(resolve));else heavyUploadActive=true;
-  try{return await action();}finally{if(heavyUploadWaiting.length)heavyUploadWaiting.shift()();else heavyUploadActive=false;}
-}
+const withUploadSlot=createUploadQueue(UPLOAD_SLOTS);
+const withBaiduSlot=createUploadQueue(BAIDU_PART_CONCURRENCY);
+const runHeavyUpload=createUploadQueue(1);
+async function withHeavyUploadSlot(action) { return runHeavyUpload(action); }
 // 边缘 503/429、以及「返回 HTML 而不是 JSON」都是瞬时故障：Worker 被换 isolate、
 // 平台丢弃请求、CDN 临时错误页。重试一两次通常就过去了；直接判失败只会把一次
 // 抖动放大成「这个主题保存失败，请重新确认」。

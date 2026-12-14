@@ -23,7 +23,7 @@ const before=process.env.BASELINE==='1', repeats=Number(process.env.REPEATS||1);
 // UPLOAD_ONLY=1 tests real browser PUT and cross-origin Baidu requests separately.
 // Pass COMPARE_APP to run a previous client against the same local server.
 // This function runs only in the test page, after app.js has been served.
-async function uploadBench(){
+async function uploadBench(parallel){
   const codec=await browserCodec();
   const bytes=new Uint8Array(await (await fetch("./original.red")).arrayBuffer());
   const hashes=await hashOriginal(codec,bytes,"test");
@@ -36,6 +36,34 @@ async function uploadBench(){
     original_url:path,library_url:path,compressed_url:path
   },codec);
   backupBlobs.set(bytes,new Blob([bytes]));
+  if(parallel){
+    const extra=new Uint8Array(await (await fetch('./parallel.red')).arrayBuffer());
+    const sha=await codec.sha256Hex(extra);
+    const send=XMLHttpRequest.prototype.send;
+    let count=0,queued,started,finished,other;
+    XMLHttpRequest.prototype.send=function(body){
+      if(body===extra) started=performance.now();
+      const result=send.call(this,body);
+      if(body instanceof Blob && ++count===4){
+        queueMicrotask(()=>{
+          queued=performance.now();
+          other=uploadBrowserObject("originals",sha,"red",extra,"application/octet-stream","parallel")
+            .then(path=>{finished=performance.now();return path;});
+        });
+      }
+      return result;
+    };
+    const begin=performance.now();
+    try{
+      await backupOriginalToBaidu(record,codec,bytes);
+      const baiduMs=Math.round(performance.now()-begin);
+      const stored=await other;
+      if(!stored || !started) throw Error("Concurrent PUT was not started");
+      const copy=await fetch(apiUrl(stored),{headers:requestHeaders()});
+      if(!copy.ok || await codec.sha256Hex(new Uint8Array(await copy.arrayBuffer()))!==sha) throw Error("R2 readback failed");
+      return {queueMs:Math.round(started-queued),r2Ms:Math.round(finished-queued),baiduMs};
+    }finally{XMLHttpRequest.prototype.send=send;}
+  }
   const begin=performance.now();
   await backupOriginalToBaidu(record,codec,bytes);
   return {putMs:Math.round(put),baiduMs:Math.round(performance.now()-begin)};
@@ -87,6 +115,7 @@ async function run({file,size},scenario){
         const asset=key.replace(/^\/reeden-library\//,'')||'index.html';
         if(!/^(?:assets\/)?[\w.-]+$/.test(asset))return res.writeHead(404).end();
         if(uploadOnly && asset==='original.red') return res.end(src);
+        if(uploadOnly && asset==='parallel.red' && process.env.PARALLEL_RED) return res.end(await readFile(process.env.PARALLEL_RED));
         let data=await readFile(path.join(root,asset));
         if(uploadOnly && asset==='app.js'){
           if(process.env.COMPARE_APP) data=await readFile(process.env.COMPARE_APP);
@@ -132,7 +161,8 @@ async function run({file,size},scenario){
     await p.goto(origin+'/reeden-library/#import');
     await p.waitForFunction(()=>document.querySelector('#apiBaseStatus')?.textContent.includes('已连接共享库'));
     if(uploadOnly){
-      const times=await p.evaluate(()=>window.uploadBench());
+      const times=await p.evaluate(parallel=>window.uploadBench(parallel),!!process.env.PARALLEL_RED);
+      if(process.env.PARALLEL_RED && !process.env.COMPARE_APP) assert.ok(times.queueMs<100,'R2 queued behind Baidu');
       assert.ok(restored?.equals(src)&&creates===1);
       console.log(JSON.stringify({size,...times,preflights,parts:traffic.length,partWindowMs:Math.round(calls.find(c=>c.route==='finish').at-calls.find(c=>c.route==='part').at),pass:true}));
       return;
