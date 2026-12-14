@@ -64,7 +64,7 @@ for (const marker of ["function primeBaiduAuthorize", "function syncBaiduAuthori
     "async function baiduBackupRequest(", "/api/backup/baidu/begin", "/api/backup/baidu/part", "/api/backup/baidu/finish",
     "上传原包到百度网盘（${finished}/${parts} 片）",
     "function createBackupPipeline(", "async function backupOneOriginal(", "backupPipeline?.push(record)",
-    "const BAIDU_PART_CONCURRENCY=3", "{attempts:2}",
+    "const BAIDU_PART_CONCURRENCY=4", "{attempts:2}",
     // 大对象单路上传 + 边缘 5xx 重试：前者防止几个 40 MB 原包同时把 Worker 内存顶满，
     // 后者防止一次瞬时 503 就把整条主题判失败（并把 HTML 错误页当正文显示出来）。
     "const UPLOAD_SLOTS = 4, HEAVY_UPLOAD_BYTES = 8 * 1024 * 1024", "function withHeavyUploadSlot(",

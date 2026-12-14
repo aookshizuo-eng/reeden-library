@@ -131,8 +131,8 @@ assert.ok(!app.includes("apiUrl('/api/backup/baidu/upload')"), "客户端仍在�
 assert.ok(app.includes("/api/backup/baidu/begin") && app.includes("/api/backup/baidu/part") && app.includes("/api/backup/baidu/finish"), "客户端未使用 begin/part/finish 分片上传");
 assert.ok(app.includes("上传原包到百度网盘（${finished}/${parts} 片）"), "分片上传缺少进度显示，大原包会被误认为卡死");
 assert.ok(/chunkSize=4\*1024\*1024/.test(app.replace(/\s+/g, "")), "分片大小必须与 Worker 的 4MB 对齐");
-assert.ok(/constBAIDU_PART_CONCURRENCY=3;/.test(app.replace(/\s+/g, "")), "分片并发档位常量缺失");
-assert.ok(/mapConcurrent\(pending,BAIDU_PART_CONCURRENCY,/.test(app.replace(/\s+/g, "")), "分片并发应走 BAIDU_PART_CONCURRENCY（3 路，Worker 内存受限）");
+assert.ok(/constBAIDU_PART_CONCURRENCY=4;/.test(app.replace(/\s+/g, "")), "分片并发档位常量缺失");
+assert.ok(/mapConcurrent\(pending,BAIDU_PART_CONCURRENCY,/.test(app.replace(/\s+/g, "")), "分片并发应走 BAIDU_PART_CONCURRENCY（所有文件共享 4 路）");
 // 分片在 Worker 侧已有 3 次退避重试，客户端再叠 3 次会把一次限流放大成 9 次 4MB 重传。
 assert.ok(/\{attempts:2\}/.test(app.replace(/\s+/g, "")), "客户端分片重试必须收紧（Worker 已重试过）");
 // finish 必须允许网络重试：Worker 侧 create 幂等，「响应丢了」不该让整条主题白传。

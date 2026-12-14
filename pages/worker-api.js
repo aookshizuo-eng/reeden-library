@@ -2271,8 +2271,10 @@ async function baiduRoutes(request, env, url, fetchImpl) {
         (expectedMd5 && !/^[a-f0-9]{32}$/.test(expectedMd5)) ||
         (request.headers.has("X-Baidu-Size") && (!Number.isSafeInteger(size) || partseq >= Math.ceil(size / BAIDU_BLOCK_SIZE))))
       throw problem(400, "分片路径、序号或校验参数无效");
-    const bytes = await baiduReadPart(request, size ? Math.min(BAIDU_BLOCK_SIZE, size - partseq * BAIDU_BLOCK_SIZE) : 0);
-    const accessToken = await baiduAccessToken(env, fetchImpl);
+    const [bytes,accessToken] = await Promise.all([
+      baiduReadPart(request, size ? Math.min(BAIDU_BLOCK_SIZE, size - partseq * BAIDU_BLOCK_SIZE) : 0),
+      baiduAccessToken(env, fetchImpl)
+    ]);
     const uploaded = await baiduUploadChunk({accessToken, path: remotePath, name, uploadid, partseq, bytes, expectedMd5, fetchImpl});
     return json({ok: true, partseq, bytes: bytes.size, md5: uploaded.md5}, 200, request, env);
   }

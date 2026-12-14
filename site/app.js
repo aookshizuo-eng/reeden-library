@@ -689,9 +689,10 @@ function saveDeviceSnapshot() {
   cacheSaveTimer = setTimeout(() => {
     const scope = apiBase || "local";
     const owner = cacheOwner();
-    const snapshot = cloneSnapshot({records: browserLibraryRecordsCache, at: browserLibraryRecordsLoadedAt, storage: state.storage, jobs: state.jobs, jobsAt: jobsSnapshotAt});
+    const snapshot = {records: browserLibraryRecordsCache, at: browserLibraryRecordsLoadedAt, storage: cloneSnapshot(state.storage), jobs: state.jobs, jobsAt: jobsSnapshotAt};
     deviceWriteQueue = deviceWriteQueue.catch(() => {}).then(async () => {
       snapshot.owner = await owner;
+      // IndexedDB put() already snapshots these values with the structured clone algorithm.
       const db = await deviceDB();
       await new Promise((resolve, reject) => {
         const tx = db.transaction("snapshots", "readwrite");
@@ -1843,12 +1844,8 @@ async function pan123DirectBackup(record,codec,config,inMemoryBytes,context){
   const reused={ok:true,provider:'123pan',key:folder?`${folder}/${fileName}`:fileName,fileId:String(stored.FileId),bytes:bytes.length,sha256,reused:true};
   await persistPan123BackupResult(record,md5,reused);return reused;
 }
-// 原包分片的并发档位：每片都要经 Worker 中转（Worker 里是一片 4 MB 的缓冲，
-// 加上转发给百度时的 multipart 副本，一片约 12 MB 常驻）。5 路 × 两条主题流水线
-// 就是 10 片同时在 Worker 内存里，再叠加一个 40 MB 的压缩包上传，很容易撞上
-// 128 MB/isolate 的上限，平台随即回 503 HTML 错误页。降到 3 路：两条主题最多
-// 6 片（约 70 MB），配合下面的大对象单路上传，峰值稳定在安全线以内。
-const BAIDU_PART_CONCURRENCY=3;
+// All files share the same four network slots. One file can use idle slots.
+const BAIDU_PART_CONCURRENCY=4;
 // A freshly checked buffer can be reused until its last consumer releases it.
 // Reloads, reselected files and R2 fallback downloads are always hashed again.
 const backupChecksums=new WeakMap();
@@ -1942,7 +1939,7 @@ async function backupOriginalToBaidu(record,codec,inMemoryBytes){
       if(failure||transferSignal()?.aborted)return;
       const chunk=bytes.subarray(index*chunkSize,(index+1)*chunkSize);
       try{
-        const part=await baiduBackupRequest(`/api/backup/baidu/part?uploadid=${encodeURIComponent(began.uploadid)}&partseq=${index}`,{
+        const part=await baiduBackupRequest('/api/backup/baidu/part',{
           method:'POST',onProgress:n=>{sent.set(index,Math.min(n,chunk.length));progress(false);},headers:requestHeaders({'Content-Type':'application/octet-stream','X-Baidu-Uploadid':encodeURIComponent(began.uploadid),
             'X-Baidu-Path':encodeURIComponent(began.path),'X-Baidu-Filename':encodeURIComponent(fileName),'X-Baidu-Partseq':String(index),
             'X-Baidu-MD5':blocks[index],'X-Baidu-Size':String(bytes.length)}),body:blob?blob.slice(index*chunkSize,(index+1)*chunkSize):chunk
@@ -4173,6 +4170,7 @@ function setView(view, replace = false) {
   if (!(typeof Object.hasOwn === "function" ? Object.hasOwn(viewNames, view) : Object.prototype.hasOwnProperty.call(viewNames, view))) view = "themes";
   const changed = state.activeView !== view;
   state.activeView = view;
+  if (changed && view==='themes' && typeof IntersectionObserver!=='function') renderThemes();
   if (view !== "storage") stopPan123Qr();
   if (changed) window.scrollTo(0, 0);
   if (location.hash !== `#${view}`) history[replace ? "replaceState" : "pushState"](null, "", `#${view}`);
@@ -5104,6 +5102,21 @@ async function refreshCatalog(kind) {
 // images under a local key, never a request containing a ticket or token.
 const coverRequests = new Map();
 const coverUrls = new Set();
+async function coverKey(owner,source,version) {
+  return location.origin + '/__covers__/' + await privateSha256Hex(new TextEncoder().encode(JSON.stringify([owner,source,version])));
+}
+async function storeCover(cache,key,blob) {
+  if (!blob?.size || blob.size>2097152 || !blob.type.startsWith("image/")) return;
+  await cache.put(key,new Response(blob));
+  const keys = await cache.keys();
+  await Promise.all(keys.slice(0,Math.max(0,keys.length-96)).map(k=>cache.delete(k)));
+}
+async function rememberUploadedCover(record,blob) {
+  const source=apiUrl(record.preview_light_url);
+  if (!blob || !record.sha256 || !window.caches || !source.startsWith(apiBase+'/api/objects/')) return;
+  const owner=await cacheOwner();
+  if (owner) await storeCover(await caches.open('reeden-covers-v1'),await coverKey(owner,source,record.sha256),blob);
+}
 async function showLocalCover(img, theme, path) {
   const source = apiUrl(path);
   const generation = libraryLoadGeneration;
@@ -5114,7 +5127,7 @@ async function showLocalCover(img, theme, path) {
     if (!owner) return direct();
     const version = theme.sha256 || theme.created_at || theme.record_sha256 || theme.updated_at;
     if (!version) return direct();
-    const key = location.origin + '/__covers__/' + await privateSha256Hex(new TextEncoder().encode(JSON.stringify([owner,source,version])));
+    const key = await coverKey(owner,source,version);
     if (!img.isConnected || generation !== libraryLoadGeneration) return;
     if (!coverRequests.has(key)) {
       const task = (async () => {
@@ -5125,13 +5138,7 @@ async function showLocalCover(img, theme, path) {
         const response = await fetch(source,{headers:requestHeaders(),cache:"no-store"});
         if (!response.ok) throw Error("preview");
         const blob = await response.blob();
-        if (blob.size && blob.size <= 2097152 && blob.type.startsWith("image/")) {
-          try {
-            await cache.put(key,new Response(blob));
-            const keys = await cache.keys();
-            await Promise.all(keys.slice(0,Math.max(0,keys.length-96)).map(k=>cache.delete(k)));
-          } catch {}
-        }
+        try { await storeCover(cache,key,blob); } catch {}
         return blob;
       })().finally(()=>coverRequests.delete(key));
       coverRequests.set(key,task);
@@ -5144,7 +5151,9 @@ async function showLocalCover(img, theme, path) {
     }
   } catch { direct(); }
 }
+let visibleCovers;
 function renderThemes() {
+  visibleCovers?.disconnect();
   coverUrls.forEach(url=>URL.revokeObjectURL(url)); coverUrls.clear();
   const list = $('#themeList');
   renderThemeAuthorFilter();
@@ -5164,9 +5173,21 @@ function renderThemes() {
       <div class="theme-info">${isNewArrival(theme) ? '<span class="arrival-label" title="新入库">新入库</span>' : ''}<div class="item-heading">${selectInput('theme', theme.id, `主题 ${title}`, isAssetBusy('theme', theme.id))}<h3 class="theme-title">${escapeHtml(title)}</h3></div>${categories.length || tags.length ? `<div class="theme-meta"><span class="theme-categories">${categories.map(category => `<em>${escapeHtml(category)}</em>`).join('')}${tags.map(tag => `<em class="is-tag" title="标签：${escapeHtml(tag)}">#${escapeHtml(tag)}</em>`).join('')}</span></div>` : ''}${theme.sync_error ? `<p class="inline-error">${escapeHtml(typeof theme.sync_error === 'string' ? theme.sync_error : Object.values(theme.sync_error).join('；'))}</p>` : ''}${theme.cleanup_warning ? `<p class="inline-error">${escapeHtml(typeof theme.cleanup_warning === 'string' ? theme.cleanup_warning : Object.values(theme.cleanup_warning).join('；'))}</p>` : ''}</div>
     </article>`;
   }).join('');
+  const covers = new WeakMap();
+  visibleCovers = typeof IntersectionObserver === 'function' ? new IntersectionObserver(entries=>{
+    for(const entry of entries) {
+      const img=entry.target;
+      if (!entry.isIntersecting || !img.isConnected) continue;
+      visibleCovers.unobserve(img);
+      showLocalCover(img,covers.get(img),img.dataset.cover);
+    }
+  },{rootMargin:'160px'}) : null;
   list.querySelectorAll('.theme-card').forEach((card,index)=>{
     const img=card.querySelector('img[data-cover]');
-    if(img) showLocalCover(img,pageItems[index],img.dataset.cover);
+    if (!img) return;
+    covers.set(img,pageItems[index]);
+    if (visibleCovers) visibleCovers.observe(img);
+    else if (state.activeView==='themes') showLocalCover(img,pageItems[index],img.dataset.cover);
   });
   $$('#themeList [data-theme-open]').forEach(button => button.addEventListener('click', event => {
     const id = button.dataset.themeOpen;
@@ -6441,6 +6462,7 @@ async function commitThemes(ids = [...selections.review], {pipelineBackup = true
             original_storage: backupOriginals?backupProvider():'r2',
             original_md5:checksums?.md5||"",original_123:null,original_123_error:"",original_baidu:null,original_baidu_error:""
           }, codec);
+          rememberUploadedCover(record,item.preview_blob).catch(()=>{});
           // 原包不会写 R2：把入库时已在内存的原包字节暂存，紧随其后的网盘备份直接复用。
           if(backupOriginals && raw?.byteLength){ backupByteStash.set(record.id, raw); await stashBackupBytes(record.id, raw,item.file); }
           // 记录已经写进 R2：这条原包可以马上开始传网盘了，不必等别的主题压完。

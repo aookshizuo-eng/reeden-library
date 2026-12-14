@@ -20,6 +20,27 @@ const samples=await Promise.all(files.map(async file=>({file,size:(await stat(fi
 samples.sort((a,b)=>a.size-b.size);
 const browser=await chromium.launch({channel:process.env.PLAYWRIGHT_CHANNEL||'msedge',headless:true});
 const before=process.env.BASELINE==='1', repeats=Number(process.env.REPEATS||1);
+// UPLOAD_ONLY=1 tests real browser PUT and cross-origin Baidu requests separately.
+// Pass COMPARE_APP to run a previous client against the same local server.
+// This function runs only in the test page, after app.js has been served.
+async function uploadBench(){
+  const codec=await browserCodec();
+  const bytes=new Uint8Array(await (await fetch("./original.red")).arrayBuffer());
+  const hashes=await hashOriginal(codec,bytes,"test");
+  const start=performance.now();
+  const path=await uploadBrowserObject("originals",hashes.sha256,"red",bytes,"application/octet-stream","test");
+  const put=performance.now()-start;
+  const record=await uploadBrowserRecord({
+    id:"theme-"+hashes.sha256.slice(0,16),kind:"theme",name:"test",source_name:"test.red",
+    original_sha256:hashes.sha256,sha256:hashes.sha256,original_size:bytes.length,
+    original_url:path,library_url:path,compressed_url:path
+  },codec);
+  backupBlobs.set(bytes,new Blob([bytes]));
+  const begin=performance.now();
+  await backupOriginalToBaidu(record,codec,bytes);
+  return {putMs:Math.round(put),baiduMs:Math.round(performance.now()-begin)};
+}
+const uploadOnly=process.env.UPLOAD_ONLY==='1';
 let failures=0;
 async function run({file,size},scenario){
   const src=await readFile(file), sha=digest(src,'sha256');
@@ -58,15 +79,22 @@ async function run({file,size},scenario){
     }
     throw new Error('Unexpected provider method: '+method);
   };
+  let preflights=0;
   const server=createServer(async(req,res)=>{
     try{
       const url=new URL(req.url,origin), key=url.pathname;
       if(!key.startsWith('/api/')){
         const asset=key.replace(/^\/reeden-library\//,'')||'index.html';
         if(!/^(?:assets\/)?[\w.-]+$/.test(asset))return res.writeHead(404).end();
-        const data=await readFile(path.join(root,asset));
+        if(uploadOnly && asset==='original.red') return res.end(src);
+        let data=await readFile(path.join(root,asset));
+        if(uploadOnly && asset==='app.js'){
+          if(process.env.COMPARE_APP) data=await readFile(process.env.COMPARE_APP);
+          data+='\nwindow.uploadBench='+uploadBench.toString()+';';
+        }
         return res.writeHead(200,{'Content-Type':asset.endsWith('js')?'application/javascript':asset.endsWith('css')?'text/css':'text/html'}).end(data);
       }
+      if(uploadOnly && req.method==='OPTIONS'){if(key.endsWith('/part'))preflights++;await wait(80);}
       const chunks=[];for await(const c of req)chunks.push(c);const body=Buffer.concat(chunks);
       const at=performance.now(), route=key.split('/').pop();
       if(key.startsWith('/api/backup/baidu/')&&req.method==='POST'){
@@ -90,16 +118,25 @@ async function run({file,size},scenario){
     }catch(e){errors.push(e.message.slice(0,200));if(!res.headersSent)res.writeHead(500);res.end('local failure');}
   });
   await new Promise(r=>server.listen(0,'127.0.0.1',r));origin=env.ALLOWED_ORIGINS='http://127.0.0.1:'+server.address().port;
+  const apiServer=uploadOnly?createServer(server.listeners('request')[0]):null;
+  if(apiServer) await new Promise(r=>apiServer.listen(0,'127.0.0.1',r));
+  const apiOrigin=apiServer?'http://127.0.0.1:'+apiServer.address().port:origin;
   const context=await browser.newContext({viewport:{width:1440,height:900}});
-  await context.addInitScript(()=>{
-    for(const [k,v] of Object.entries({'api-base':location.origin,'sync-write-token':'local-only','backup-123-enabled':'on','baidu-connected':'on','auto-resume-queue':'off','local-cleanup-enabled':'off'}))localStorage.setItem('reeden-'+k,v);
+  await context.addInitScript(apiOrigin=>{
+    for(const [k,v] of Object.entries({'api-base':apiOrigin,'sync-write-token':'local-only','backup-123-enabled':'on','baidu-connected':'on','auto-resume-queue':'off','local-cleanup-enabled':'off'}))localStorage.setItem('reeden-'+k,v);
     window.longs=[];new PerformanceObserver(l=>window.longs.push(...l.getEntries().map(e=>[e.startTime,e.duration]))).observe({type:'longtask',buffered:true});
-  });
+  },apiOrigin);
   const p=await context.newPage();p.on('pageerror',e=>errors.push(e.message));
-  const status=()=>p.evaluate(()=>['pan123BackupStatus','transferProgressTitle','reviewBatchStatus','themeDialogStatus'].map(k=>document.getElementById(k)?.textContent).join(' | '));
+  let coverGets=0; p.on("request",r=>{if(r.method()==="GET"&&r.url().includes("/api/objects/previews/"))coverGets++});const status=()=>p.evaluate(()=>['pan123BackupStatus','transferProgressTitle','reviewBatchStatus','themeDialogStatus'].map(k=>document.getElementById(k)?.textContent).join(' | '));
   try{
     await p.goto(origin+'/reeden-library/#import');
     await p.waitForFunction(()=>document.querySelector('#apiBaseStatus')?.textContent.includes('已连接共享库'));
+    if(uploadOnly){
+      const times=await p.evaluate(()=>window.uploadBench());
+      assert.ok(restored?.equals(src)&&creates===1);
+      console.log(JSON.stringify({size,...times,preflights,parts:traffic.length,partWindowMs:Math.round(calls.find(c=>c.route==='finish').at-calls.find(c=>c.route==='part').at),pass:true}));
+      return;
+    }
     await p.locator('#unifiedInput').setInputFiles(file);
     await p.waitForFunction(()=>document.querySelectorAll('.review-card').length===1&&document.querySelector('#pauseTransfer').hidden,null,{timeout:90000});
     const tStart=await p.evaluate(()=>performance.now()),start=performance.now();
@@ -169,17 +206,19 @@ async function run({file,size},scenario){
     }
     const pass=scenario==='corrupt'?!saved&&creates===0:valid&&saved&&creates===1&&recs.length===1;
     const long=await p.evaluate(start=>window.longs.filter(e=>e[0]>=start).map(e=>e[1]),tStart);
-    const result={scenario,size,pass,valid,saved,entries,creates,commitMs:Math.round(cutoff-start),backupMs:calls.length?Math.round(cutoff-calls[0].at):null,transferred:traffic.reduce((n,o)=>n+o.len,0),resumedBytes,partRequests:traffic.length,apiCalls:calls.length,maxLongMs:Math.max(0,...long),errors};
+    const result={coverGets,scenario,size,pass,valid,saved,entries,creates,commitMs:Math.round(cutoff-start),backupMs:calls.length?Math.round(cutoff-calls[0].at):null,transferred:traffic.reduce((n,o)=>n+o.len,0),resumedBytes,partRequests:traffic.length,apiCalls:calls.length,maxLongMs:Math.max(0,...long),errors};
     if(!pass||scenario==='corrupt')result.note=latest.slice(0,260);
     console.log(JSON.stringify(result));
     if(!before&&(!pass||scenario==='interrupt'&&resumedBytes>=size))failures++;
   }catch(e){console.log(JSON.stringify({scenario,size,exception:e.message.slice(0,240),status:await status(),errors}));failures++;}
-  finally{await context.close();server.closeAllConnections();server.close();}
+  finally{apiServer?.closeAllConnections();apiServer?.close();await context.close();server.closeAllConnections();server.close();}
 }
 try{
   for(let round=0;round<repeats;round++)for(const sample of samples)await run(sample,'normal');
-  const mid=samples.find(s=>s.size>chunksize*2);
-  if(mid)for(const s of ['partial','interrupt'])await run(mid,s);
-  for(const s of ['corrupt','disconnect','lostFinish'])await run(samples[0],s);
+  if(!uploadOnly){
+    const mid=samples.find(s=>s.size>chunksize*2);
+    if(mid)for(const s of ['partial','interrupt'])await run(mid,s);
+    for(const s of ['corrupt','disconnect','lostFinish'])await run(samples[0],s);
+  }
 }finally{await browser.close();}
 assert.equal(failures,0,'backup roundtrip failures');
