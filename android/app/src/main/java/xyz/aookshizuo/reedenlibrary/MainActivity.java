@@ -117,25 +117,43 @@ public final class MainActivity extends Activity {
             }
         } catch (Exception ignored) {
         }
+        // Some document providers only grant the URI through ClipData.
+        ClipData clip = intent.getClipData();
+        if (clip != null) {
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                Uri uri = clip.getItemAt(i).getUri();
+                if (uri != null && !uris.contains(uri)) uris.add(uri);
+            }
+        }
+        intent.setClipData(null);
         // 同一个 Intent 可能被重复投递（旋转屏幕、回到前台），取过的就不再处理。
         intent.removeExtra(Intent.EXTRA_STREAM);
         intent.setData(null);
-        if (uris.isEmpty()) return;
+        if (uris.isEmpty()) {
+            Toast.makeText(this, "未收到文件地址，请从文件管理器选择分享", Toast.LENGTH_LONG).show();
+            return;
+        }
         new Thread(() -> {
-            for (Uri uri : uris) importSharedUri(uri);
-            runOnUiThread(this::publishSharedFiles);
+            int failed = 0;
+            for (Uri uri : uris) if (!importSharedUri(uri)) failed++;
+            final int unreadable = failed;
+            runOnUiThread(() -> {
+                if (unreadable > 0) Toast.makeText(this, unreadable + " 个文件无法读取，请用系统文件选择器重新选择", Toast.LENGTH_LONG).show();
+                publishSharedFiles();
+            });
         }, "red-garden-share").start();
     }
 
     private boolean importSharedUri(Uri uri) {
+        if (uri == null || !("content".equals(uri.getScheme()) || "file".equals(uri.getScheme()))) return false;
         DocumentInfo info = describe(uri);
         String name = info != null && info.name != null ? info.name : null;
         // content:// 走 OpenableColumns 能拿到真实文件名；file:// 通常 query 不到，
         // 从 URI 末段补上。否则名字会变成「分享文件」、没有后缀，网页端按后缀分流就会失败。
-        if (name == null && uri != null) {
+        if ((name == null || name.isEmpty() || !name.contains(".")) && uri != null) {
             try {
                 String last = uri.getLastPathSegment();
-                if (last != null && !last.isEmpty()) name = last;
+                if (last != null && !last.isEmpty() && (name == null || name.isEmpty() || last.contains("."))) name = new File(last).getName();
             } catch (Exception ignored) {
             }
         }

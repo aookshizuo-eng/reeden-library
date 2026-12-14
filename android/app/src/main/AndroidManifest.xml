@@ -30,6 +30,21 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="*/*" />
             </intent-filter>
+            <!-- Explicit types for file managers that filter wildcard handlers. -->
+            <intent-filter android:label="用 Red Garden 导入">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="application/x-red" />
+                <data android:mimeType="application/zip" />
+                <data android:mimeType="application/x-zip-compressed" />
+                <data android:mimeType="font/ttf" />
+                <data android:mimeType="font/otf" />
+                <data android:mimeType="image/svg+xml" />
+            </intent-filter>
             <!-- 文件管理器 / 微信 / 浏览器里点开主题、字体、RED 文件时，
                  系统「用其他应用打开」走的是 ACTION_VIEW 而不是 SEND。
                  只注册 SEND 会导致本 App 不出现在打开方式列表里。

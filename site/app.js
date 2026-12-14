@@ -202,7 +202,7 @@ async function saveApiBaseSetting() {
   if ($("#storageForm").hidden) storageDirty = false;
   // The previous library may belong to another API; never reuse its cached
   // records after the address changes.
-  if (oldBase !== apiBase) {
+  if (oldBase !== apiBase || writeAccess.token !== syncToken) {
     browserLibraryRecordsCache = undefined;
     state.themes = []; state.fonts = []; state.assets = []; state.jobs = []; jobsSnapshotAt = 0;
     state.storage = null;
@@ -511,6 +511,7 @@ async function repairMissingPrivatePreviews() {
   if (repaired) { renderAssets(); toast(`已补全 ${repaired} 个高亮包的预览`); }
 }
 async function loadLibraryAfterConnection({fromSave = false} = {}) {
+  let showingSnapshot = false;
   const generation = ++libraryLoadGeneration;
   const remote = Boolean(apiBase);
   const current = () => generation === libraryLoadGeneration;
@@ -519,8 +520,18 @@ async function loadLibraryAfterConnection({fromSave = false} = {}) {
   };
   if (remote) status(fromSave ? "已保存同步地址。正在读取共享库（1/3 存储配置）…" : "正在读取共享库（1/3 存储配置）…");
   try {
+    const cached = await restoreDeviceCache(current);
+    if (!current()) return;
+    updateCacheInfo();
+    if (cached === "matched" && browserSyncEnabled() && Array.isArray(browserLibraryRecordsCache)) {
+      state.themes = browserLibraryRecordsCache.filter(item => item.kind === "theme");
+      state.fonts = browserLibraryRecordsCache.filter(item => item.kind === "font");
+      state.assets = browserLibraryRecordsCache.filter(item => item.kind === "asset");
+      renderThemes(); renderFonts(); renderAssets();
+      showingSnapshot = true;
+      status("已显示本机缓存，正在连接共享库…");
+    }
     if(apiBase)await ensureWriteAccess();
-    await restoreDeviceCache();
     if(!current())return;
     if (state.storage?.mode === "browser-local" && Array.isArray(browserLibraryRecordsCache)) {
       storageReady = true;
@@ -528,7 +539,7 @@ async function loadLibraryAfterConnection({fromSave = false} = {}) {
       state.themes = browserLibraryRecordsCache.filter(item => item.kind === "theme");
       state.fonts = browserLibraryRecordsCache.filter(item => item.kind === "font");
       state.assets = browserLibraryRecordsCache.filter(item => item.kind === "asset");
-      renderThemes(); renderFonts(); renderAssets();
+      if (cached !== "matched") saveDeviceSnapshot();
     }
     // After authentication, fetch the cold index alongside storage configuration.
     // Local-service mode has different API routes and must keep the original order.
@@ -559,6 +570,16 @@ async function loadLibraryAfterConnection({fromSave = false} = {}) {
     refreshSettingsControls();
   } catch (error) {
     if (!current()) return;
+    if (error.accessDenied) {
+      state.themes = []; state.fonts = []; state.assets = []; state.jobs = [];
+      writeAccess = {base:"", token:"", at:0}; privateReadTicket = "";
+      browserLibraryRecordsCache = undefined;
+      renderThemes(); renderFonts(); renderAssets();
+    } else if (showingSnapshot) {
+      status("连接失败，保留本机缓存。" + error.message, true);
+      updateCacheInfo();
+      return;
+    }
     for (const kind of Object.keys(libraryKinds)) {
       const output = $(`[data-library-status="${kind}"]`);
       if (!output.hidden) {
@@ -585,11 +606,12 @@ async function ensureWriteAccess() {
   const response = await fetchWithReadTimeout(apiUrl("/api/session"), {headers: requestHeaders()}, 10000);
   if (response.status === 404) return true; // compatible with previous Worker
   const data = await response.json().catch(() => ({}));
+  if (response.status >= 500 || response.status === 429) throw new Error("共享库暂时不可用，请稍后刷新");
   if (!response.ok || !data.canWrite) {
     const message = syncToken ? "此设备的访问口令无效。请从已连接设备生成接入链接或导出加密配置。" : "此设备尚未连接私有库。请打开接入链接并输入迁移口令，或在设置导入加密配置。";
     operationMessage($("#apiBaseStatus"), message, true);$('#connectionDetails').open=true;
     toast(message);
-    throw new Error(message);
+    throw Object.assign(new Error(message), {accessDenied:true});
   }
   privateReadTicket=data.ticket||'';privateReadTicketUntil=data.expires||Date.now()+300000;
   writeAccess = {base: apiBase, token: syncToken, at: Date.now()};
@@ -666,8 +688,10 @@ function saveDeviceSnapshot() {
   clearTimeout(cacheSaveTimer);
   cacheSaveTimer = setTimeout(() => {
     const scope = apiBase || "local";
+    const owner = cacheOwner();
     const snapshot = cloneSnapshot({records: browserLibraryRecordsCache, at: browserLibraryRecordsLoadedAt, storage: state.storage, jobs: state.jobs, jobsAt: jobsSnapshotAt});
     deviceWriteQueue = deviceWriteQueue.catch(() => {}).then(async () => {
+      snapshot.owner = await owner;
       const db = await deviceDB();
       await new Promise((resolve, reject) => {
         const tx = db.transaction("snapshots", "readwrite");
@@ -684,9 +708,15 @@ function saveDeviceSnapshot() {
     });
   }, 0);
 }
-async function restoreDeviceCache() {
+async function cacheOwner() {
+  if (!apiBase || !syncToken || !window.crypto?.subtle) return "";
+  return privateSha256Hex(new TextEncoder().encode(JSON.stringify([apiBase,syncToken])));
+}
+async function restoreDeviceCache(current = () => true) {
   try {
-    const saved = await readDeviceSnapshot();
+    const [saved, owner] = await Promise.all([readDeviceSnapshot(), cacheOwner()]);
+    if (!current()) return;
+    if (saved?.owner && saved.owner !== owner) { browserLibraryRecordsCache = undefined; return; }
     if (saved) {
       if (Array.isArray(saved.records)) {
         browserLibraryRecordsCache = latestRecords(saved.records);
@@ -694,6 +724,7 @@ async function restoreDeviceCache() {
       }
       if (saved.storage) state.storage = saved.storage;
       if (Array.isArray(saved.jobs)) { state.jobs = saved.jobs; jobsSnapshotAt = saved.jobsAt || 0; }
+      return saved.owner && saved.owner === owner ? "matched" : "legacy";
     }
   } catch { cachePersistent = false; }
   updateCacheInfo();
@@ -5054,6 +5085,7 @@ async function refreshCatalog(kind) {
   button.disabled = true;
   catalogStatus(kind, `正在刷新${libraryKinds[kind].name}…`);
   try {
+    if (apiBase && !libraryStarted) await ensureWriteAccess();
     if (remoteUnavailable) {
       remoteUnavailable = false;
       await loadStorage();
@@ -5068,7 +5100,52 @@ async function refreshCatalog(kind) {
   }
 }
 
+// The ticket in assetUrl changes on each launch. Cache only versioned cover
+// images under a local key, never a request containing a ticket or token.
+const coverRequests = new Map();
+const coverUrls = new Set();
+async function showLocalCover(img, theme, path) {
+  const source = apiUrl(path);
+  const generation = libraryLoadGeneration;
+  const direct = () => { if (img.isConnected && generation === libraryLoadGeneration) img.src = assetUrl(path); };
+  if (!syncToken || !source.startsWith(apiBase + '/api/objects/') || !window.caches || !window.crypto?.subtle) return direct();
+  try {
+    const owner = await cacheOwner();
+    if (!owner) return direct();
+    const version = theme.sha256 || theme.created_at || theme.record_sha256 || theme.updated_at;
+    if (!version) return direct();
+    const key = location.origin + '/__covers__/' + await privateSha256Hex(new TextEncoder().encode(JSON.stringify([owner,source,version])));
+    if (!img.isConnected || generation !== libraryLoadGeneration) return;
+    if (!coverRequests.has(key)) {
+      const task = (async () => {
+        const cache = await caches.open('reeden-covers-v1');
+        const hit = await cache.match(key);
+        if (hit) return hit.blob();
+        if (generation !== libraryLoadGeneration || writeAccess.base !== apiBase || writeAccess.token !== syncToken) return null;
+        const response = await fetch(source,{headers:requestHeaders(),cache:"no-store"});
+        if (!response.ok) throw Error("preview");
+        const blob = await response.blob();
+        if (blob.size && blob.size <= 2097152 && blob.type.startsWith("image/")) {
+          try {
+            await cache.put(key,new Response(blob));
+            const keys = await cache.keys();
+            await Promise.all(keys.slice(0,Math.max(0,keys.length-96)).map(k=>cache.delete(k)));
+          } catch {}
+        }
+        return blob;
+      })().finally(()=>coverRequests.delete(key));
+      coverRequests.set(key,task);
+    }
+    const blob = await coverRequests.get(key);
+    if (!blob && img.isConnected && writeAccess.base === apiBase && writeAccess.token === syncToken) return showLocalCover(img,theme,path);
+    if (blob && img.isConnected && generation === libraryLoadGeneration) {
+      img.src = URL.createObjectURL(blob);
+      coverUrls.add(img.src);
+    }
+  } catch { direct(); }
+}
 function renderThemes() {
+  coverUrls.forEach(url=>URL.revokeObjectURL(url)); coverUrls.clear();
   const list = $('#themeList');
   renderThemeAuthorFilter();
   renderThemeCategoryFilter();
@@ -5083,10 +5160,14 @@ function renderThemes() {
     const tags = recordTags(theme).filter(tag => !categories.includes(tag));
     return `<article class="theme-card" data-theme-id="${escapeHtml(theme.id)}">
       <button class="theme-card-hit" type="button" data-theme-open="${escapeHtml(theme.id)}" aria-label="查看 ${escapeHtml(title)} 的详情"></button>
-      <div class="theme-preview">${preview.url ? `<div class="theme-thumbnail"><img src="${escapeHtml(assetUrl(preview.url))}" alt="${escapeHtml(title)} 主题预览" loading="lazy" /></div>` : '<span class="preview-empty">暂无预览</span>'}<span class="preview-caption" title="作者：${escapeHtml(author)}">${escapeHtml(author)}</span><button class="theme-more" type="button" data-theme-details="${escapeHtml(theme.id)}" aria-label="查看 ${escapeHtml(title)} 的详情">⋯</button></div>
+      <div class="theme-preview">${preview.url ? `<div class="theme-thumbnail"><img data-cover="${escapeHtml(preview.url)}" alt="${escapeHtml(title)} 主题预览" loading="lazy" /></div>` : '<span class="preview-empty">暂无预览</span>'}<span class="preview-caption" title="作者：${escapeHtml(author)}">${escapeHtml(author)}</span><button class="theme-more" type="button" data-theme-details="${escapeHtml(theme.id)}" aria-label="查看 ${escapeHtml(title)} 的详情">⋯</button></div>
       <div class="theme-info">${isNewArrival(theme) ? '<span class="arrival-label" title="新入库">新入库</span>' : ''}<div class="item-heading">${selectInput('theme', theme.id, `主题 ${title}`, isAssetBusy('theme', theme.id))}<h3 class="theme-title">${escapeHtml(title)}</h3></div>${categories.length || tags.length ? `<div class="theme-meta"><span class="theme-categories">${categories.map(category => `<em>${escapeHtml(category)}</em>`).join('')}${tags.map(tag => `<em class="is-tag" title="标签：${escapeHtml(tag)}">#${escapeHtml(tag)}</em>`).join('')}</span></div>` : ''}${theme.sync_error ? `<p class="inline-error">${escapeHtml(typeof theme.sync_error === 'string' ? theme.sync_error : Object.values(theme.sync_error).join('；'))}</p>` : ''}${theme.cleanup_warning ? `<p class="inline-error">${escapeHtml(typeof theme.cleanup_warning === 'string' ? theme.cleanup_warning : Object.values(theme.cleanup_warning).join('；'))}</p>` : ''}</div>
     </article>`;
   }).join('');
+  list.querySelectorAll('.theme-card').forEach((card,index)=>{
+    const img=card.querySelector('img[data-cover]');
+    if(img) showLocalCover(img,pageItems[index],img.dataset.cover);
+  });
   $$('#themeList [data-theme-open]').forEach(button => button.addEventListener('click', event => {
     const id = button.dataset.themeOpen;
     if (state.operation || isAssetBusy('theme', id)) { toast('请等待当前任务完成'); return; }
