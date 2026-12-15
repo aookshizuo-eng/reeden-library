@@ -1,5 +1,5 @@
 // 收藏库的两件事：
-//   1. HTML 预览按 1024px 桌面视口排版，再把主内容块放大到刚好填满卡片——
+//   1. HTML 预览按 480px 紧凑视口排版，再把主内容块放大到刚好填满卡片——
 //      以前直接塞进 140px 宽的 iframe，页面被挤成窄屏、出现滚动条，内容看不全。
 //   2. 「刷新预览」按原包重画 RED 收藏的预览图：入库时预览失败或想换一套时，
 //      不必删掉重传。
@@ -112,7 +112,7 @@ try{
   assert.ok(cardsReady,'两条收藏没有渲染出来');
   assert.ok(errors.length===0,`页面报错：${errors[0]}`);
 
-  // 1) HTML 卡片：整页按 1024px 桌面视口排版，再整体缩到卡片框里。
+  // 1) HTML 卡片：整页按 480px 紧凑视口排版，再整体缩到卡片框里。
   // 页面对象带 CSP sandbox，读不到内部版面，只能验证外层框的缩放；
   // 关键是不能再把页面塞进 140px 宽的 iframe（会挤成窄屏、出滚动条）。
   assert.ok(await waitFor(()=>p.evaluate(()=>document.querySelectorAll('#assetList .asset-html-frame.is-fitted').length===1)),'HTML 预览没有适配卡片尺寸');
@@ -125,13 +125,13 @@ try{
     return {
       viewport:iframe.style.width,
       scale,
-      expected:+(box.width/1024).toFixed(3),
+      expected:+(box.width/480).toFixed(3),
       coversFrame:Math.abs(rect.width-box.width)<1.5&&Math.abs(rect.height-box.height)<1.5,
       clipped:getComputedStyle(frame).overflow,
       styledHeight:iframe.style.height,
     };
   });
-  assert.equal(htmlCard.viewport,'1024px','HTML 预览应按桌面视口排版');
+  assert.equal(htmlCard.viewport,'480px','HTML 预览应按紧凑视口排版');
   assert.ok(htmlCard.scale>0.05,'HTML 预览要有缩放比');
   assert.ok(Math.abs(htmlCard.scale-htmlCard.expected)<0.02,`缩放比应按卡片宽度算：${htmlCard.scale} vs ${htmlCard.expected}`);
   assert.ok(htmlCard.coversFrame,'缩放后的 iframe 应正好盖住卡片预览框');

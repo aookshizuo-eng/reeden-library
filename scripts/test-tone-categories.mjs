@@ -109,3 +109,8 @@ assert.ok(toneFamilies(pureBlack).includes('黑色系'),'全黑应判黑色系')
 assert.equal(pureBlack.colorFamily,'','无彩色不该强行给出色系');
 
 console.log('PASS: 取色逐像素统计正确（红青不塌灰、色系=数量最多、冷暖随主色系），分类阈值白/黑/明暗/低高饱和/色系都能区分。');
+assert.equal(hueColorFamily(218,.7,.5),'蓝色系');
+assert.ok(toneFamilies(sampleToneFromPixels(imageData(...fill([207,221,239],100)))).includes('蓝色系'));
+assert.equal(sampleToneFromPixels([...imageData([22,88,170]),255,0,0,0,255,0,0,0]).colorFamily,'蓝色系');
+assert.equal(sampleToneFromPixels([255,0,0,0]),null);
+assert.ok(toneFamilies({light:.25,saturation:.2,colorFamily:'',hueStrength:0}).some(x=>x.endsWith('系')));

@@ -91,7 +91,8 @@ try{
   assert.ok(image.w>0&&image.h>0,`SVG 预览图必须真的渲染出来：${JSON.stringify(image)}`);
   // SVG 必须用原始矢量文件显示，不能用会截断无尺寸 SVG 的 JPG 预览。
   assert.match(image.src,/\/assets\/.*\.svg/,'卡片 SVG 必须直接显示原始矢量文件，而不是 JPG 预览');
-  assert.equal(image.fit,'cover','SVG 预览必须铺满卡片框，不能缩成一小块让人点开才看清');
+  assert.equal(image.fit,'contain','SVG 必须完整显示');
+  assert.ok((await p.locator('#assetList .asset-card img').first().boundingBox()).width>=230,'预览宽度不足');
   // 详情弹窗要有「复制代码」按钮，点了把 SVG 源码放进剪贴板。
   await context.grantPermissions(['clipboard-read','clipboard-write']);
   await p.locator('#assetList .asset-card [data-record-details]').first().click();
@@ -121,3 +122,10 @@ try{
   assert.deepEqual(errors,[]);
   console.log('PASS: SVG 识别/转存/收录正常，卡片直接显示原始矢量文件，详情可一键复制 SVG 源码。');
 }finally{await browser.close();await new Promise(resolve=>server.close(resolve));}
+
+// Verify the same arithmetic used by Reeden progress files, without executing expressions.
+const appSource=await readFile(path.join(root,'site/app.js'),'utf8');
+const {runInNewContext}=await import('node:vm');
+const render=runInNewContext(appSource.slice(appSource.indexOf('function progressSvg('),appSource.indexOf('const svgSources='))+';progressSvg');
+assert.equal(render('<svg viewBox="0 {w} {h}"><path d="M{= w / 2} {= (h - 4) * 0.5}"/></svg>'),'<svg viewBox="0 0 360 144"><path d="M180 70"/></svg>');
+assert.equal(render('{= alert(1)}'),'{= alert(1)}');

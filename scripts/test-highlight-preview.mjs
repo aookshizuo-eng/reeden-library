@@ -95,6 +95,13 @@ try{
   const updated=(await read('asset')).filter(item=>String(item.id)===String(record.id)).sort((a,b)=>String(b.updated_at).localeCompare(String(a.updated_at)))[0];
   assert.equal(updated.author,'糕手','作者必须独立保存');
   assert.equal(updated.red_category,'高亮','改作者不能动分类');
+  await p.route('**/api/objects/previews/**',route=>route.fulfill({status:404,body:''}));
+  await p.reload();
+  await p.waitForFunction(()=>Array.from(document.querySelectorAll('#assetList img')).some(img=>img.src.startsWith('data:image/')&&img.naturalWidth>0),null,{timeout:12000});
+  const current=(await read('asset')).find(item=>item.id===record.id);
+  assert.equal(current.object_url,record.object_url);
+  assert.equal(current.preview_url,record.preview_url);
+  if(process.env.PREVIEW_SHOT)await p.locator('#assetList .asset-card').first().screenshot({path:process.env.PREVIEW_SHOT});
   assert.deepEqual(errors,[]);
   console.log('PASS: 高亮规则包解出规则摘要并生成预览；类型与作者分开存，缺作者显示占位，作者可事后补。');
 }finally{await browser.close();await new Promise(resolve=>server.close(resolve));}

@@ -252,3 +252,26 @@ button.primary-button:enabled:hover,button[data-variant=default]:enabled:hover {
   #removeImportWithLocal{grid-column:1/-1}
 }
 .badge.is-good,.preset-card:has(input:checked){color:var(--accent-deep);background:var(--accent-soft)}
+
+/* The asset itself gets the available width, including in the detail sheet. */
+.view .catalog-grid.asset-library-grid:not(.is-list){
+  grid-template-columns:repeat(auto-fill,minmax(min(100%,268px),1fr));gap:20px
+}
+.view .catalog-grid.asset-library-grid:not(.is-list) .asset-compact{
+  padding:12px;border-radius:18px;background:#ffffffb8
+}
+#assetList:not(.is-list) .theme-preview{order:-1;margin-bottom:12px}
+#assetList:not(.is-list) .theme-thumbnail{aspect-ratio:1;padding:0;border-radius:12px;background:#f4f5fa}
+#assetList:not(.is-list) [data-category="HTML"] .theme-thumbnail{aspect-ratio:3/4}
+#assetList:not(.is-list) .asset-compact-title{font-size:15px;line-height:1.45}
+#assetList:not(.is-list) .asset-compact-head{padding-bottom:0;gap:7px}
+#assetList .theme-thumbnail .asset-preview-button img,
+#recordDialog .record-dialog-preview .asset-preview-button img{object-fit:contain;object-position:center}
+#assetList .asset-preview-button.is-svg,#recordDialog .asset-preview-button.is-svg{
+  background:repeating-conic-gradient(#e5e7ef 0 25%,#f7f8fc 0 50%) 0 0/24px 24px
+}
+#recordDialog .record-dialog-preview :is(.asset-preview-button,.asset-html-frame){height:min(65dvh,680px);max-height:none}
+@media(max-width:580px){
+  .view .catalog-grid.asset-library-grid:not(.is-list){grid-template-columns:1fr;gap:16px}
+  #recordDialog .record-dialog-preview :is(.asset-preview-button,.asset-html-frame){height:min(70dvh,105vw)}
+}

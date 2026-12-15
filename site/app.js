@@ -389,7 +389,7 @@ async function saveRefreshedAsset(asset, patch, codec = null, blob = null) {
 // 加密包先用明文图片拼，拼不出图再请 Worker 解出高亮规则摘要画色条。
 async function rebuildAssetPreviewBlob(asset, codec) {
   const source = String(asset.object_url || asset.url || asset.download_url || "");
-  if (!source) return null;
+  if (!source || (apiBase && !apiUrl(source).startsWith(apiBase+"/api/"))) return null;
   const response = await fetchWithReadTimeout(assetUrl(source), {headers: requestHeaders(), cache: "no-store"}, 60000);
   if (!response.ok) throw new Error(`读取原包失败（HTTP ${response.status}）`);
   const raw = new Uint8Array(await response.arrayBuffer());
@@ -403,7 +403,7 @@ async function rebuildAssetPreviewBlob(asset, codec) {
     entries = await codec.extractPrivatePreviewImages(raw);
   }
   const sourceName = asset.file_name || asset.source_file_name || asset.name || "";
-  const kind = redPartKind(entries, {header: inspection?.header, container_format: inspection.format, source_name: sourceName});
+  const kind = assetPrimaryCategory(asset)==="高亮" ? "highlight" : redPartKind(entries, {header: inspection?.header, container_format: inspection.format, source_name: sourceName});
   let blob = null;
   if (entries.length) {
     blob = kind ? (await composeRedPartPreviewBlob(entries, codec, kind)) || await composeThemePreviewBlob(entries, codec) : await composeThemePreviewBlob(entries, codec);
@@ -478,38 +478,48 @@ async function refreshAssetPreview(assetId, button = null) {
 }
 // 入库早于「高亮规则预览」的收藏没有图。补一次预览：读原包 → Worker 解出规则
 // 摘要 → 画图 → 上传 previews → 写一条新版本记录（记录不可变，用新版本覆盖旧的）。
-async function repairMissingPrivatePreviews() {
-  if (!browserSyncEnabled() || state.operation) return;
-  const candidates = state.assets.filter(asset => asset.asset_type === "red" && !asset.preview_url && assetRedCategory(asset) === "高亮");
-  if (!candidates.length) return;
-  // 每个标签页半小时最多补一次，避免每次刷新都去拉原包。
-  const key = "reeden-private-preview-repair";
-  if (Date.now() - Number(sessionStorage.getItem(key) || 0) < 1800000) return;
-  sessionStorage.setItem(key, String(Date.now()));
-  const codec = await browserCodec();
-  let repaired = 0;
-  for (const asset of candidates.slice(0, 4)) {
-    const sourceUrl = String(asset.object_url || asset.url || "");
-    if (!sourceUrl) continue;
-    try {
-      const response = await fetchWithReadTimeout(assetUrl(sourceUrl), {headers: requestHeaders()}, 60000);
-      if (!response.ok) continue;
-      const raw = new Uint8Array(await response.arrayBuffer());
-      const summary = await privatePreviewSummary(raw);
-      if (!summary) continue;
-      const blob = await composeHighlightRulePreviewBlob(summary, asset.name);
-      if (!blob) continue;
-      await saveRefreshedAsset(asset, {
-        preview_kind: "highlight",
-        preview_details: {...(asset.preview_details || {}), kind: "highlight", rules: Array.isArray(summary.rules) ? summary.rules.length : 0, rule_count: Number(summary.rule_count) || 0},
-      }, codec, blob);
-      repaired += 1;
-    } catch (error) {
-      console.warn("高亮规则预览补全失败", asset.name, error);
-    }
+const previewPending=new Set();
+let previewQueue=Promise.resolve();
+function repairMissingPrivatePreviews(){
+  if(!browserSyncEnabled() || !libraryStarted || state.activeView!=="assets")return;
+  for(const card of document.querySelectorAll('#assetList [data-asset-id]')){
+    const asset=state.assets.find(x=>String(x.id)===card.dataset.assetId);
+    if(!asset || !['高亮','阅读主题'].includes(assetPrimaryCategory(asset))) continue;
+    const slot=card.querySelector('.catalog-asset-preview');
+    if(!slot || slot.dataset.failed || (asset.preview_url && !slot.dataset.broken) || localAssetPreviews.has(asset) || previewPending.has(asset))continue;
+    const rect=card.getBoundingClientRect();
+    if(rect.bottom< -200 || rect.top>innerHeight+200)continue;
+    const generation=libraryLoadGeneration;
+    previewPending.add(asset);
+    previewQueue=previewQueue.then(async()=>{
+      if(!card.isConnected || state.activeView!=='assets' || generation!==libraryLoadGeneration)return;
+      const label=slot.querySelector('.asset-preview-empty');
+      if(label)label.textContent='正在读取预览…';
+      try{
+        const blob=await rebuildAssetPreviewBlob(asset,await browserCodec());
+        if(!blob)throw Error('包内没有可读取的图片或规则');
+        if(generation!==libraryLoadGeneration || !state.assets.includes(asset))return;
+        const url=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=()=>reject(reader.error);reader.readAsDataURL(blob);});
+        if(generation!==libraryLoadGeneration)return;
+        localAssetPreviews.set(asset,url);
+        for(const node of document.querySelectorAll('#assetList [data-asset-id]')){
+          if(node.dataset.assetId===String(asset.id))node.querySelector('.catalog-asset-preview').innerHTML=assetPreview(asset,true);
+        }
+        if($('#recordDialog').open && $('#recordDialog [data-record-form]')?.dataset.recordForm===String(asset.id))$('#recordDialog .record-dialog-preview').innerHTML=assetPreview(asset);
+      }catch(error){
+        if(label)label.textContent='预览不可用，点刷新重试';
+        slot.dataset.failed='1';slot.title=error.message;
+      }
+    }).finally(()=>previewPending.delete(asset));
   }
-  if (repaired) { renderAssets(); toast(`已补全 ${repaired} 个高亮包的预览`); }
 }
+const localAssetPreviews=new WeakMap();
+let previewScrollTimer;
+window.addEventListener('scroll',()=>{
+  if(state.activeView!=='assets')return;
+  clearTimeout(previewScrollTimer);
+  previewScrollTimer=setTimeout(repairMissingPrivatePreviews,100);
+},{passive:true,capture:true});
 async function loadLibraryAfterConnection({fromSave = false} = {}) {
   let showingSnapshot = false;
   const generation = ++libraryLoadGeneration;
@@ -2881,10 +2891,12 @@ function sampleToneFromPixels(data) {
   try {
     if (!data || data.length < 4) return null;
     const familyCounts = new Map();
-    let lightSum = 0, satSum = 0, colored = 0, warmPx = 0, coolPx = 0;
+    let pixels=0, lightSum = 0, satSum = 0, colored = 0, warmPx = 0, coolPx = 0;
     const WARM_FAMILIES = new Set(["红色系", "棕色系", "橙色系", "黄色系", "粉色系"]);
     const COOL_FAMILIES = new Set(["绿色系", "青色系", "蓝色系", "蓝紫系", "紫色系"]);
     for (let index = 0; index < data.length; index += 4) {
+      if(data[index+3]<128) continue;
+      pixels++;
       const pr = data[index], pg = data[index + 1], pb = data[index + 2];
       const max = Math.max(pr, pg, pb), min = Math.min(pr, pg, pb);
       const delta = max - min;
@@ -2894,7 +2906,7 @@ function sampleToneFromPixels(data) {
       // 纯白/纯黑像素不参与色系统计：它们没有色相，却占面积大，会把主色系带偏。
       // 彩度门槛用 colorMin(.10) 而不是 gray(.16)：棕/褐像素饱和度常在 .1~.16，
       // 用 .16 会把它们全跳过，棕色主题就只剩下「低饱和、灰色系」。
-      if (sat < TONE.colorMin || light < .09 || light > .93) continue;
+      if (delta < 12 || sat < .065 || light < .06 || light > .96) continue;
       satSum += sat;
       colored++;
       let hue = 0;
@@ -2904,12 +2916,12 @@ function sampleToneFromPixels(data) {
         else hue = (pr - pg) / delta + 4;
         hue *= 60; if (hue < 0) hue += 360;
       }
-      const family = hueColorFamily(hue, sat, light);
+      const family = hueColorFamily(hue, Math.max(TONE.gray,sat), light);
       if (family) familyCounts.set(family, (familyCounts.get(family) || 0) + 1);
       if (WARM_FAMILIES.has(family)) warmPx++;
       else if (COOL_FAMILIES.has(family)) coolPx++;
     }
-    const pixels = data.length / 4;
+    if(!pixels)return null;
     const light = lightSum / pixels;
     // 饱和度取有彩像素的平均；整张都无彩色时才是 0。这样一张白底主题不会被
     // 大量白像素稀释成「低饱和」误判——白底主题本来就由亮度判成白色系。
@@ -3231,6 +3243,19 @@ async function composeRedPartPreviewBlob(entries, codec, mode) {
     // 纯配色阅读主题（只有背景色/正文色，没有背景图）以前直接返回 null，
     // 卡片上就只剩「暂无预览」。这里按包里的配色画两页：左侧日间、右侧夜间，
     // 标题用主色、正文用正文色，至少能看出这套阅读主题的观感。
+    if(mode==="highlight"){
+      for(const entry of entries){
+        if(!/\.json$/i.test(entry.name))continue;
+        try{
+          const value=JSON.parse(new TextDecoder().decode(entry.bytes));
+          const list=[value,value.rules,value.data,value.data?.rules].find(Array.isArray);
+          const rules=(list||[]).filter(r=>r&&(r.keyword||r.pattern||r.styleColorType||r.regex)).map(r=>({
+            name:r.name,keyword:r.keyword||r.pattern||r.regex,color:r.color||r.styleColorType,palette:r.styleColorType
+          }));
+          if(rules.length)return composeHighlightRulePreviewBlob({rules,name:value.name},entry.name);
+        }catch{}
+      }
+    }
     if (mode !== "reader") return null;
     const themeEntry = entries.find(entry => /(^|\/)theme\.json$/i.test(String(entry?.name || "")));
     let metadata; try { metadata = JSON.parse(new TextDecoder().decode(themeEntry.bytes)); } catch { return null; }
@@ -3309,7 +3334,7 @@ async function composeRedPartPreviewBlob(entries, codec, mode) {
       // 单独的高亮包：只排高亮图片本身，一条一块，不掺背景图。
       const strips = items.slice(0, 4);
       const gap = 20, margin = 84;
-      const height = Math.min(230, (1000 - margin * 2 - gap * (strips.length - 1)) / strips.length);
+      const height = (1000 - margin * 2 - gap * (strips.length - 1)) / strips.length;
       let y = (1000 - (strips.length * height + (strips.length - 1) * gap)) / 2;
       for (const item of strips) { card(item, margin, y, 1000 - margin * 2, height, 18); y += height + gap; }
     } else {
@@ -3319,7 +3344,7 @@ async function composeRedPartPreviewBlob(entries, codec, mode) {
       const pageWidth = highlights.length ? 620 : 760;
       const pageX = highlights.length ? 52 : (1000 - pageWidth) / 2;
       const pageY = 70;
-      card(background, pageX, pageY, pageWidth, 860, 24, "cover");
+      card(background, pageX, pageY, pageWidth, 860, 24, "contain");
       if (highlights.length) {
         const columnX = pageX + pageWidth + 34;
         const columnWidth = 1000 - columnX - 52;
@@ -3725,12 +3750,13 @@ function hueColorFamily(hue, saturation = 1, light = .5) {
   if (saturation < TONE.gray) return light >= TONE.white ? "白色系" : light <= TONE.black ? "黑色系" : "灰色系";
   // 粉/玫红在中文本地语境里自成一套：330~355 大片洋红都算粉色，别塞进红色。
   // 红只保留靠近 0° 的一段与 355° 之后。
+  if ((h<10 || h>=355) && light>.68 && saturation<.52) return "粉色系";
   if (h < 12 || h >= 355) return "红色系";
   if (h < 38) return "橙色系";
   if (h < 66) return "黄色系";
   if (h < 150) return "绿色系";   // 60~150 绿：120~150 的标准绿不能再判成青
   if (h < 200) return "青色系";
-  if (h < 200) return "蓝色系";
+  if (h < 245) return "蓝色系";
   if (h < 255) return "蓝紫系";
   if (h < 290) return "紫色系";
   if (h < 320) return "粉色系";
@@ -3762,7 +3788,7 @@ function toneFamilies(tone) {
   if (!extremeLight) {
     if (saturation < TONE.lowSat) list.push("低饱和");
     else if (saturation >= TONE.highSat) list.push("高饱和");
-    if (saturation < TONE.gray) list.push("灰色系");
+    if (saturation < TONE.gray && !(tone.colorFamily && tone.hueStrength>=.12)) list.push("灰色系");
   }
   // 3) 色系：主色系像素占比够（>= 12%）就认。旧阈值 1.2 是按 sat×亮度累加的
   // 权重设的，新取色改成 0~1 的像素占比，必须同步改，否则色系永远判不出来。
@@ -3774,6 +3800,7 @@ function toneFamilies(tone) {
       && hueStrength >= .12 && !list.includes("灰色系")) {
     if (!list.includes(tone.colorFamily)) list.push(tone.colorFamily);
   }
+  if(list.length && !list.some(t=>t.endsWith("系"))) list.push(light>.79?"白色系":light<.21?"黑色系":"灰色系");
   // 4) 冷暖兜底：没有任何其它标签时，至少给一个冷暖倾向。
   if (!list.length) list.push(tone?.warm ? "暖色" : "冷色");
   return list;
@@ -4208,6 +4235,7 @@ function setView(view, replace = false) {
     if (view === "fonts") loadFonts().catch(error => toast(error.message));
     if (view === "assets") loadAssets().catch(error => toast(error.message));
   }
+  if(view==="assets"){scheduleFitHtmlPreviews();repairMissingPrivatePreviews();}
   if (libraryStarted && view === "jobs") loadJobs().catch(() => {});
   if (libraryStarted && view === "storage") {
     loadStorage().catch(error => toast(error.message));
@@ -4616,15 +4644,30 @@ async function patchThemeCategories(theme, categories, autoFields) {
 // 用户手动加的 categories 原样保留。老主题存了 preview_tone，无需重传原包即可用新规则。
 async function reclassifyThemeTone(theme, button) {
   if (!theme || state.operation) return;
-  if (!theme.preview_tone) { toast('这条记录没有色调数据，请「更新预览」后再重算'); return; }
-  const next = themeToneCategories(theme.preview_tone, theme.preview_details || {});
   button.disabled = true;
   try {
     await ensureWriteAccess();
+    let tone=theme.preview_tone;
+    const url=theme.preview_light_url||theme.preview_dark_url;
+    if(url){
+      const res=await fetchWithReadTimeout(assetUrl(url),{headers:apiUrl(url).startsWith(apiBase+"/api/")?requestHeaders():{}},30000);
+      if(!res.ok) throw Error("无法读取预览图");
+      const bitmap=await createImageBitmap(await res.blob());
+      try{
+        const canvas=document.createElement('canvas');canvas.width=canvas.height=96;
+        const ctx=canvas.getContext('2d');
+        ctx.drawImage(bitmap,0,0,96,96);
+        tone=sampleToneFromPixels(ctx.getImageData(0,0,96,96).data);
+      }finally{bitmap.close();}
+    }
+    if(!tone)throw Error("请先更新预览");
+    const next=themeToneCategories(tone,theme.preview_details||{});
+    const previousAuto=new Set(theme.auto_categories||[theme.auto_category]);
+    const manual=(theme.categories||[]).filter(tag=>!previousAuto.has(tag));
     await ensureRecordReference(theme);
     const result = await api(`/api/themes/${encodeURIComponent(theme.id)}`, {
       method: 'PATCH', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({record_sha256: theme.record_sha256, auto_categories: next, auto_category: next[0] || ''}),
+      body: JSON.stringify({record_sha256: theme.record_sha256, categories:manual, auto_categories: next, auto_category: next[0] || ''}),
     });
     Object.assign(theme, result.item || {});
     updateCachedRecord(theme);
@@ -5442,6 +5485,7 @@ function fontMatchesCategory(font) {
 // 之前用「有没有作者/风格」判未分类，导致图集、SVG 同时出现在两个标签里。
 function assetPrimaryCategory(asset) {
   const category = assetRedCategory(asset);
+  if(/高亮|highlight/i.test(category)||asset.preview_kind==="highlight")return "高亮";
   if (["图集", "高亮", "阅读主题", "标题样式"].includes(category)) return category;
   const type = String(asset.asset_type || asset.extension || "").toLowerCase();
   if (type === "svg") return "SVG";
@@ -5517,14 +5561,83 @@ function renderAssetFilterTabs() {
     .map(tab => `<button class="filter-chip asset-filter-tab${tab.value === state.assetFilter ? " is-active" : ""}" type="button" role="tab" aria-selected="${tab.value === state.assetFilter}" data-asset-filter="${tab.value}">${escapeHtml(tab.label)} <span>${counts[tab.value] || 0}</span></button>`)
     .join("");
 }
+// Render Reeden progress templates as isolated images. Never evaluate scripts.
+function progressSvg(source){
+  const vars={w:360,h:144,em:15,chapterPct:68,bookPct:42,percent:42,bookPercent:42,
+    chapter:"68%",book:"42%",page:42,total:100,chapterNumber:8};
+  function number(expr){
+    const tokens=expr.match(/[a-zA-Z_]\w*|\d*\.?\d+|[^\s]/g)||[];
+    if(tokens.length>96)throw Error();
+    let i=0;
+    function atom(){
+      const t=tokens[i++];
+      if(t==='('){const n=sum();if(tokens[i++]!==')')throw Error();return n;}
+      if(t==='-')return -atom();
+      if(t==='+')return atom();
+      if(typeof vars[t]==='number')return vars[t];
+      if(!Number.isFinite(Number(t)))throw Error();
+      return Number(t);
+    }
+    function term(){
+      let n=atom();
+      while(tokens[i]==='*'||tokens[i]==='/')n=tokens[i++]==='*'?n*atom():n/atom();
+      return n;
+    }
+    function sum(){
+      let n=term();
+      while(tokens[i]==='+'||tokens[i]==='-')n=tokens[i++]==='+'?n+term():n-term();
+      return n;
+    }
+    const value=sum();
+    if(i!==tokens.length||!Number.isFinite(value))throw Error();
+    return +value.toFixed(4);
+  }
+  return source.replace(/viewBox=(["'])0\s+\{w\}\s+\{h\}\1/g,'viewBox="0 0 360 144"')
+    .replace(/\{\s*(=)?\s*([^{}]{1,180})\}/g,(full,calc,expr)=>{
+      const key=expr.trim();
+      if(!calc)return Object.prototype.hasOwnProperty.call(vars,key)?vars[key]:full;
+      try{return number(expr);}catch{return full;}
+    });
+}
+const svgSources=new Map();
+async function fitProgressSvg(img){
+  const key=img.getAttribute("src");
+  if(!key||!key.startsWith(apiBase+'/api/objects/')||img.dataset.checked)return;
+  img.dataset.checked="1";
+  try{
+    if(!svgSources.has(key)){
+      if(svgSources.size>=36)svgSources.delete(svgSources.keys().next().value);
+      svgSources.set(key,(async()=>{
+        const response=await fetchWithReadTimeout(key,{cache:'force-cache'},20000);
+        if(!response.ok)throw Error();
+        const src=(await response.text()).trim();
+        if(src.length>1500000||!/[{](?:=|w\}|h\}|chapter|book|page|percent)/.test(src))return '';
+        const svg=progressSvg(src);
+        return 'data:image/svg+xml;charset=utf-8,'+encodeURIComponent(svg);
+      })());
+    }
+    const url=await svgSources.get(key);
+    if(url&&img.isConnected){
+      img.closest('button').dataset.previewUrl=url;
+      img.src=url;
+    }
+  }catch{svgSources.delete(key);}
+}
+document.addEventListener('load',event=>{
+  const img=event.target;
+  if(!(img instanceof HTMLImageElement) || !img.matches('.asset-preview-button.is-svg img'))return;
+  const frame=img.closest('#assetList:not(.is-list) .theme-thumbnail');
+  if(frame && img.naturalHeight)frame.style.aspectRatio=String(Math.min(2.5,Math.max(.7,img.naturalWidth/img.naturalHeight)));
+  fitProgressSvg(img);
+},true);
 function assetPreview(asset, compact = false) {
-  const url = assetUrl(asset.preview_url || asset.object_url || asset.url || "");
+  const url = assetUrl(asset.preview_url || asset.object_url || asset.url || asset.download_url || "");
   if (!url) return `<div class="asset-preview-empty">暂无预览</div>`;
   const type = assetTypeLabel(asset);
   const rawType = String(asset.asset_type || asset.extension || "").toLowerCase();
   // RED 图集/高亮只有浏览器合成的 JPG 预览；直接给图片，不能塞 iframe。
-  if (rawType === "red") {
-    const preview = assetUrl(asset.preview_url || "");
+  if (rawType === "red" || ["高亮","阅读主题"].includes(type)) {
+    const preview = localAssetPreviews.get(asset)||assetUrl(asset.preview_url || "");
     if (!preview) return `<div class="asset-preview-empty">暂无预览</div>`;
     return `<button class="preview-open asset-preview-button" type="button" aria-label="${escapeHtml(asset.name || asset.file_name || type)}，点击放大" data-preview-url="${escapeHtml(preview)}" data-preview-title="${escapeHtml(asset.name || asset.file_name || type)}" data-preview-description="${escapeHtml(type)}预览。"><img src="${escapeHtml(preview)}" alt="${escapeHtml(asset.name || asset.file_name || type)}" loading="lazy" /></button>`;
   }
@@ -5541,10 +5654,10 @@ function assetPreview(asset, compact = false) {
   // 页面塞进 140px 宽的 iframe 会触发窄屏排版、出现横向滚动条，内容被裁掉。
   return `<div class="asset-html-frame${compact ? " is-compact" : ""}"><iframe class="asset-html-preview" title="${escapeHtml(asset.name || asset.file_name || "HTML")} 预览" src="${escapeHtml(url)}" sandbox="" loading="lazy"></iframe></div>`;
 }
-// HTML 预览统一按 1024px 宽的桌面视口排版，再等比缩放到外层框里：整页内容都能
+// HTML 预览统一按 480px 宽的紧凑视口排版，再等比缩放到外层框里：整页内容都能
 // 看到，也不会把模板自带的窄屏断点当成最终样式。缩放比只取决于外层框的宽度，
 // iframe 绝对定位，不会出现「缩放 → 重排 → 再缩放」的回环。
-const HTML_PREVIEW_VIEWPORT_WIDTH = 1024;
+const HTML_PREVIEW_VIEWPORT_WIDTH = 480;
 function fitHtmlPreviewFrame(frame) {
   const preview = frame.querySelector(".asset-html-preview");
   const width = frame.clientWidth, height = frame.clientHeight;
@@ -5585,7 +5698,7 @@ function libraryRecordCard(kind,record,preview,caption) {
     // 一屏能扫到十几二十个收藏。卡片只留「分类 + 第一个标签」两段元信息（没标签时
     // 退回作者），文件名、SHA、全部标签留在详情弹窗——之前每张卡 16:9 大图加两行
     // 元信息，四个收藏就占满一屏。
-    return `<article class="theme-card catalog-card asset-card asset-compact" data-record-card="asset" data-asset-id="${id}">
+    return `<article class="theme-card catalog-card asset-card asset-compact" data-record-card="asset" data-category="${escapeHtml(primaryCategory)}" data-asset-id="${id}">
     <button class="theme-card-hit" type="button" data-record-open="asset" data-record-id="${id}" aria-label="查看 ${escapeHtml(name)} 的详情"></button>
     <div class="asset-compact-head"><div class="item-heading">${selectInput('asset',record.id,name,isAssetBusy('asset',record.id))}<h3 class="asset-compact-title">${escapeHtml(name)}</h3></div><div class="asset-compact-meta"><span class="theme-categories">${typeCategory?`<em class="is-key">${escapeHtml(typeCategory)}</em>`:''}<em class="${author?'':'is-empty'}" title="${author?`作者：${escapeHtml(author)}`:'未填写作者，点开卡片可以补上'}">${escapeHtml(author||'未填作者')}</em></span><span class="asset-compact-size">${record.bytes?formatBytes(record.bytes):''}</span></div></div>
     <div class="theme-preview"><div class="theme-thumbnail catalog-asset-preview${preview.includes("asset-html-frame") ? " is-html" : ""}">${preview}</div><button class="asset-refresh-preview" type="button" data-refresh-asset="${id}" title="只刷新这一张预览" aria-label="刷新 ${escapeHtml(name)} 的预览">⟳</button><button class="theme-more" type="button" data-record-details="asset" data-record-id="${id}" aria-label="查看 ${escapeHtml(name)} 的详情">⋯</button></div>
@@ -5699,9 +5812,44 @@ function assetCard(asset, imported = false) {
     <details class="asset-edit"><summary>编辑分类</summary><div class="asset-meta">${escapeHtml(assetFileNameLabel(asset))} · ${asset.bytes ? formatBytes(asset.bytes) : ""} · SHA ${escapeHtml(String(asset.sha256 || "").slice(0, 12))}</div><form class="asset-meta-form" data-record-form="${escapeHtml(asset.id || "")}" data-record-kind="asset"><div class="asset-meta-fields"><label>作者<input name="author" value="${escapeHtml(author)}" placeholder="作者" /></label><label>风格<input name="style" value="${escapeHtml(style)}" placeholder="风格" /></label><label>标签<input name="tags" value="${escapeHtml(tags.join(", "))}" placeholder="标签，用逗号分隔" /></label></div><button class="text-button" type="submit">保存分类</button></form></details>
   </article>`;
 }
+document.addEventListener("error",async event=>{
+  const img=event.target;
+  if(!(img instanceof HTMLImageElement))return;
+  const card=img.closest('#assetList [data-asset-id]');
+  if(!card)return;
+  const asset=state.assets.find(x=>String(x.id)===card.dataset.assetId);
+  if(!asset)return;
+  if(assetPrimaryCategory(asset)==='SVG'){
+    if(!img.dataset.fallback){
+      img.dataset.fallback='normalized';
+      try{
+        const url=apiUrl(asset.object_url||asset.url||asset.download_url);
+        if(!url.startsWith(apiBase+'/api/objects/'))throw Error();
+        const res=await fetchWithReadTimeout(url,{headers:requestHeaders()},20000);
+        if(!res.ok)throw Error();
+        const raw=new TextDecoder().decode(trimSvgPreamble(new Uint8Array(await res.arrayBuffer())));
+        const start=raw.search(/<svg[\s>]/i);
+        if(start<0)throw Error();
+        let svg=raw.slice(start);
+        if(!/^<svg[^>]*\sxmlns=/i.test(svg))svg=svg.replace(/^<svg/i,'<svg xmlns="http://www.w3.org/2000/svg"');
+        img.src='data:image/svg+xml;charset=utf-8,'+encodeURIComponent(progressSvg(svg));
+        return;
+      }catch{}
+    }
+    if(img.dataset.fallback!=='jpg' && asset.preview_url){
+      img.dataset.fallback='jpg';img.src=assetUrl(asset.preview_url);
+    }else img.alt='SVG 无法显示，请刷新预览';
+  }else if(['高亮','阅读主题'].includes(assetPrimaryCategory(asset))){
+    const slot=card.querySelector('.catalog-asset-preview');
+    slot.dataset.broken='1';
+    slot.innerHTML='<div class="asset-preview-empty">正在读取预览…</div>';
+    repairMissingPrivatePreviews();
+  }
+},true);
 function renderAssets() {
   const list = $("#assetList");
   const visible = catalogPage("asset");
+
   list.innerHTML = visible.map(asset => assetCard(asset)).join("");
   renderAssetFilterTabs();
   const legacyFilter = $("#assetCategoryFilter");
@@ -5710,6 +5858,7 @@ function renderAssets() {
   $$(".delete-record[data-kind='asset']").forEach(button => button.addEventListener("click", () => deleteSelectedRecords("asset", [button.dataset.id])));
   updateBulkControls();
   scheduleFitHtmlPreviews(list);
+  repairMissingPrivatePreviews();
 }
 function renderImportedAssets() {
   const assets = state.importAssetIds.map(id => state.assets.find(asset => asset.id === id)).filter(Boolean);
@@ -6463,7 +6612,7 @@ async function commitThemes(ids = [...selections.review], {pipelineBackup = true
             sha256: assetSha, original_sha256: originalSha, original_size: raw.length, compressed_size: compressedBytes.length,
             compression_supported: item.info?.container_format!=='red_v1_gzip'&&!privatePreserved,container_format:item.info?.container_format, status:item.info?.container_format==='red_v1_gzip'||privatePreserved?'browser_original':"browser_compressed", source_name: item.info.source_name,
             // 色系识别：把主色系 + 明暗/阅读属性一起写进类别，别只存一个 auto_category。
-            categories: withBatchCategories([...(item.info.auto_categories || [item.info.auto_category]), ...(item.info.categories || [])]),
+            categories: withBatchCategories(item.info.categories || []), preview_tone:item.info.preview_tone,
             auto_categories: item.info.auto_categories || (item.info.auto_category ? [item.info.auto_category] : []),
             compressed_url: compressedPath, library_url: compressedPath, preview_light_url: previewPath, preview_dark_url: "", preview_details: previewDetails,
             saved_to_cloud: true, cloud: "cloudflare_r2", sync_status: { library: "synced" }, sync_error: "", original_url: originalPath,
