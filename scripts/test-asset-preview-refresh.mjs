@@ -43,11 +43,11 @@ const galleryBytes=Buffer.concat([
   Buffer.from([82,69,68,2]),
   storeZip([1,2,3].map((index)=>({name:`${index}.jpg`,bytes:png(300,420,[80+index*40,96,120])})).concat([{name:'meta.json',bytes:Buffer.from(JSON.stringify({name:'封面图集-刷新测试'}))}]))
 ]);
-// 固定 480×640 海报 + 灰色页面：模板最常见的样子，正好检验「整页缩进卡片」。
+// 居中 360×460 海报 + 灰色页面：模板最常见的样子，正好检验「整页缩进卡片」。
 const htmlSource=`<!doctype html><meta charset="utf-8"><title>预览模板</title>
 <style>
   html,body{margin:0;height:100%;background:#e9e9e9;overflow:hidden;font-family:system-ui,sans-serif}
-  .poster{position:absolute;left:0;top:0;width:480px;height:640px;box-sizing:border-box;padding:32px;background:#fafafa;color:#141416}
+  .poster{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:360px;height:460px;box-sizing:border-box;padding:32px;background:linear-gradient(145deg,#c6dcff,#fce3ee);color:#141416}
   .poster h1{margin:0 0 12px;font-size:34px}
   .poster p{margin:0;color:#6b6b72;font-size:20px}
 </style>
@@ -112,35 +112,30 @@ try{
   assert.ok(cardsReady,'两条收藏没有渲染出来');
   assert.ok(errors.length===0,`页面报错：${errors[0]}`);
 
-  // 1) HTML 卡片：整页按 480px 紧凑视口排版，再整体缩到卡片框里。
-  // 页面对象带 CSP sandbox，读不到内部版面，只能验证外层框的缩放；
-  // 关键是不能再把页面塞进 140px 宽的 iframe（会挤成窄屏、出滚动条）。
-  assert.ok(await waitFor(()=>p.evaluate(()=>document.querySelectorAll('#assetList .asset-html-frame.is-fitted').length===1)),'HTML 预览没有适配卡片尺寸');
-  const htmlCard=await p.evaluate(()=>{
-    const frame=document.querySelector('#assetList .asset-html-frame');
-    const iframe=frame.querySelector('.asset-html-preview');
-    const rect=iframe.getBoundingClientRect();
-    const box=frame.getBoundingClientRect();
-    const scale=Number((iframe.style.transform.match(/scale\(([\d.]+)\)/)||[])[1]||0);
-    return {
-      viewport:iframe.style.width,
-      scale,
-      expected:+(box.width/480).toFixed(3),
-      coversFrame:Math.abs(rect.width-box.width)<1.5&&Math.abs(rect.height-box.height)<1.5,
-      clipped:getComputedStyle(frame).overflow,
-      styledHeight:iframe.style.height,
-    };
-  });
-  assert.equal(htmlCard.viewport,'480px','HTML 预览应按紧凑视口排版');
-  assert.ok(htmlCard.scale>0.05,'HTML 预览要有缩放比');
-  assert.ok(Math.abs(htmlCard.scale-htmlCard.expected)<0.02,`缩放比应按卡片宽度算：${htmlCard.scale} vs ${htmlCard.expected}`);
-  assert.ok(htmlCard.coversFrame,'缩放后的 iframe 应正好盖住卡片预览框');
-  assert.equal(htmlCard.clipped,'hidden','预览框要裁掉多余部分，不能撑出滚动条');
-
+  await p.waitForFunction(()=>document.querySelector('#assetList .asset-html-frame.is-fitted'));
+  for(const width of [1440,390,1440]){
+    await p.setViewportSize({width,height:960});
+    await p.waitForTimeout(300);
+    const dims=await p.evaluate(()=>{
+      const frame=document.querySelector('#assetList .asset-html-frame');
+      const iframe=frame.querySelector('iframe'), rect=iframe.getBoundingClientRect();
+      const box=frame.getBoundingClientRect(), poster=iframe.contentDocument.querySelector('.poster').getBoundingClientRect();
+      const scale=rect.width/iframe.offsetWidth;
+      const left=rect.left+poster.x*scale,top=rect.top+poster.y*scale;
+      return {cols:getComputedStyle(document.querySelector('#assetList')).gridTemplateColumns.split(' ').length,
+        covers:left<=box.left+1&&top<=box.top+1&&left+poster.width*scale>=box.right-1&&top+poster.height*scale>=box.bottom-1,
+        centered:Math.abs(left+poster.width*scale/2-box.left-box.width/2)<1&&Math.abs(top+poster.height*scale/2-box.top-box.height/2)<1,
+        scripts:iframe.sandbox.contains('allow-scripts')};
+    });
+    console.log(width,dims);
+    assert.ok(dims.covers&&dims.centered&&!dims.scripts);
+    if(width===390)assert.equal(dims.cols,3);
+    if(process.env.SHOTS)await p.locator('#assetList').screenshot({path:process.env.SHOTS+'/fit-'+width+'.png'});
+  }
   // 2) 刷新预览是「单个文件」的操作：点图集卡上的按钮只重画图集，
   //    不能整页重拉，也不能顺手重载旁边 HTML 卡的预览。
   const galleryId='asset-'+gallerySha.slice(0,16),htmlId='asset-'+htmlSha.slice(0,16);
-  const htmlSrcBefore=await p.locator(`#assetList .asset-card[data-asset-id="${htmlId}"] .asset-html-preview`).getAttribute('src');
+  const htmlSrcBefore=await p.locator(`#assetList .asset-card[data-asset-id="${htmlId}"] .asset-html-preview`).getAttribute('data-template');
   assert.ok(await p.locator(`#assetList .asset-card[data-asset-id="${galleryId}"] [data-refresh-asset]`).isVisible(),'图集卡片缺少单卡刷新预览按钮');
   await p.locator(`#assetList .asset-card[data-asset-id="${galleryId}"] [data-refresh-asset]`).click();
   assert.ok(await waitFor(()=>p.evaluate(()=>/预览已刷新/.test(document.querySelector('#toast')?.textContent||''))),'刷新预览没有回报结果');
@@ -149,12 +144,12 @@ try{
     return sources.some(source=>source.includes('/previews/'));
   });
   assert.ok(previewed,'图集卡片没有换上新的预览图');
-  const htmlSrcAfter=await p.locator(`#assetList .asset-card[data-asset-id="${htmlId}"] .asset-html-preview`).getAttribute('src');
+  const htmlSrcAfter=await p.locator(`#assetList .asset-card[data-asset-id="${htmlId}"] .asset-html-preview`).getAttribute('data-template');
   assert.equal(htmlSrcAfter,htmlSrcBefore,'刷新一个收藏不应重载其它收藏的预览');
   // 单卡按钮同样能即时重载 HTML 预览（缓存穿透）。
   await p.locator(`#assetList .asset-card[data-asset-id="${htmlId}"] [data-refresh-asset]`).click();
   assert.ok(await waitFor(async()=>{
-    const src=await p.locator(`#assetList .asset-card[data-asset-id="${htmlId}"] .asset-html-preview`).getAttribute('src');
+    const src=await p.locator(`#assetList .asset-card[data-asset-id="${htmlId}"] .asset-html-preview`).getAttribute('data-template');
     return !!src&&new URL(src,origin).searchParams.has('v');
   }),'单卡刷新没有重新载入 HTML 预览');
 

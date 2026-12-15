@@ -431,11 +431,12 @@ function setAssetRefreshBusy(button, busy) {
 function reloadAssetPreviewElements(root = document) {
   const stamp = String(Date.now());
   root.querySelectorAll(".asset-preview-button img, .asset-html-preview").forEach(element => {
-    const source = element.getAttribute("src");
+    const source = element.dataset.template || element.getAttribute("src");
     if (!source) return;
     const url = new URL(source, location.href);
     url.searchParams.set("v", stamp);
-    element.src = url.href;
+    if(element.dataset.template){element.dataset.template=url.href;loadHtmlTemplate(element);}
+    else element.src = url.href;
   });
 }
 async function refreshAssetPreview(assetId, button = null) {
@@ -5626,8 +5627,6 @@ async function fitProgressSvg(img){
 document.addEventListener('load',event=>{
   const img=event.target;
   if(!(img instanceof HTMLImageElement) || !img.matches('.asset-preview-button.is-svg img'))return;
-  const frame=img.closest('#assetList:not(.is-list) .theme-thumbnail');
-  if(frame && img.naturalHeight)frame.style.aspectRatio=String(Math.min(2.5,Math.max(.7,img.naturalWidth/img.naturalHeight)));
   fitProgressSvg(img);
 },true);
 function assetPreview(asset, compact = false) {
@@ -5648,25 +5647,79 @@ function assetPreview(asset, compact = false) {
     const svgUrl = assetUrl(asset.object_url || asset.url || asset.download_url || asset.preview_url || "");
     return `<button class="preview-open asset-preview-button is-svg" type="button" aria-label="${escapeHtml(asset.name || asset.file_name || "SVG")}，点击放大" data-preview-url="${escapeHtml(svgUrl)}" data-preview-title="${escapeHtml(asset.name || asset.file_name || "SVG")}" data-preview-description="SVG 矢量预览，点击放大可查看完整图形。"><img src="${escapeHtml(svgUrl)}" alt="${escapeHtml(asset.name || asset.file_name || "SVG")}" loading="lazy" /></button>`;
   }
-  // A blank sandbox keeps user HTML isolated from the library page while still
-  // allowing CSS and markup to render for a useful thumbnail.
-  // iframe 外面套一层定尺寸的框：页面按桌面宽度排版，再整体缩到卡片里。直接把
-  // 页面塞进 140px 宽的 iframe 会触发窄屏排版、出现横向滚动条，内容被裁掉。
-  return `<div class="asset-html-frame${compact ? " is-compact" : ""}"><iframe class="asset-html-preview" title="${escapeHtml(asset.name || asset.file_name || "HTML")} 预览" src="${escapeHtml(url)}" sandbox="" loading="lazy"></iframe></div>`;
+  return `<div class="asset-html-frame${compact ? " is-compact" : ""}"><iframe class="asset-html-preview" title="${escapeHtml(asset.name || asset.file_name || "HTML")} 预览" data-template="${escapeHtml(url)}" sandbox="allow-same-origin" referrerpolicy="no-referrer"></iframe></div>`;
 }
-// HTML 预览统一按 480px 宽的紧凑视口排版，再等比缩放到外层框里：整页内容都能
-// 看到，也不会把模板自带的窄屏断点当成最终样式。缩放比只取决于外层框的宽度，
-// iframe 绝对定位，不会出现「缩放 → 重排 → 再缩放」的回环。
-const HTML_PREVIEW_VIEWPORT_WIDTH = 480;
-function fitHtmlPreviewFrame(frame) {
-  const preview = frame.querySelector(".asset-html-preview");
-  const width = frame.clientWidth, height = frame.clientHeight;
-  if (!preview || width < 2 || height < 2) return;
-  const scale = width / HTML_PREVIEW_VIEWPORT_WIDTH;
-  preview.style.width = `${HTML_PREVIEW_VIEWPORT_WIDTH}px`;
-  preview.style.height = `${Math.round(height / scale)}px`;
-  preview.style.transform = `scale(${scale})`;
-  frame.classList.add("is-fitted");
+// Measure the rendered template in a scriptless frame. No template code runs.
+const htmlFrames=new WeakMap();
+const templateObserver=typeof IntersectionObserver==='function'?new IntersectionObserver(entries=>{
+  for(const {target,isIntersecting} of entries)if(isIntersecting){
+    templateObserver.unobserve(target);
+    loadHtmlTemplate(target);
+  }
+},{rootMargin:'160px'}):null;
+async function loadHtmlTemplate(iframe){
+  const source=iframe.dataset.template;
+  const state={source};
+  htmlFrames.set(iframe,state);
+  try{
+    const response=await fetchWithReadTimeout(source,{headers:source.startsWith(apiBase+'/api/')?requestHeaders():{}},30000);
+    if(!response.ok)throw Error();
+    const html=await response.text();
+    if(!iframe.isConnected||htmlFrames.get(iframe)!==state)return;
+    iframe.setAttribute('sandbox','allow-same-origin');
+    iframe.style.width='1024px';iframe.style.height='900px';
+    iframe.onload=()=>{
+      if(!iframe.isConnected||htmlFrames.get(iframe)!==state)return;
+      const doc=iframe.contentDocument;
+      if(!doc?.body)return;
+      const measure=()=>{
+        if(!iframe.isConnected||htmlFrames.get(iframe)!==state)return;
+        let parent=doc.body, bounds;
+        for(let depth=0;depth<5;depth++){
+          const boxes=Array.from(parent.children,el=>({el,r:el.getBoundingClientRect()}))
+            .filter(({r})=>r.width>1&&r.height>1);
+          if(!boxes.length)break;
+          const left=Math.min(...boxes.map(b=>b.r.left)),top=Math.min(...boxes.map(b=>b.r.top));
+          const right=Math.max(...boxes.map(b=>b.r.right)),bottom=Math.max(...boxes.map(b=>b.r.bottom));
+          if(right-left<60||bottom-top<40)break;
+          bounds={left,top,width:right-left,height:bottom-top};
+          if(boxes.length!==1||bounds.width<1000||bounds.height<880)break;
+          parent=boxes[0].el;
+        }
+        state.bounds=bounds||{left:0,top:0,width:1024,height:900};
+        fitHtmlPreviewFrame(iframe.parentElement);
+      };
+      measure();
+      doc.fonts?.ready.then(measure);
+    };
+    iframe.srcdoc=`<!doctype html><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; base-uri 'none'; form-action 'none'"><style>html,body{margin:0;overflow:hidden}</style>`+html;
+  }catch{
+    if(htmlFrames.get(iframe)!==state)return;
+    if(!iframe.isConnected)return;
+    iframe.onload=null;
+    iframe.setAttribute("sandbox","");
+    iframe.removeAttribute('srcdoc');iframe.src=source;
+    iframe.style.width='480px';iframe.style.height='640px';
+    state.bounds={left:0,top:0,width:480,height:640};
+    fitHtmlPreviewFrame(iframe.parentElement);
+  }
+}
+function fitHtmlPreviewFrame(frame){
+  const preview=frame?.querySelector('.asset-html-preview');
+  if(!preview)return;
+  const state=htmlFrames.get(preview);
+  if(!state){
+    if(templateObserver)templateObserver.observe(preview);
+    else loadHtmlTemplate(preview);
+    return;
+  }
+  const box=state.bounds,w=frame.clientWidth,h=frame.clientHeight;
+  if(!box||!w||!h)return;
+  const scale=(frame.classList.contains('is-compact')?Math.max:Math.min)(w/box.width,h/box.height);
+  const x=(w-box.width*scale)/2-box.left*scale;
+  const y=(h-box.height*scale)/2-box.top*scale;
+  preview.style.transform=`translate(${x}px,${y}px) scale(${scale})`;
+  frame.classList.add('is-fitted');
 }
 function fitHtmlPreviews(root = document) {
   root.querySelectorAll(".asset-html-frame").forEach(fitHtmlPreviewFrame);
@@ -5850,6 +5903,7 @@ function renderAssets() {
   const list = $("#assetList");
   const visible = catalogPage("asset");
 
+  list.querySelectorAll('.asset-html-preview').forEach(el=>templateObserver?.unobserve(el));
   list.innerHTML = visible.map(asset => assetCard(asset)).join("");
   renderAssetFilterTabs();
   const legacyFilter = $("#assetCategoryFilter");

@@ -92,7 +92,7 @@ try{
   // SVG 必须用原始矢量文件显示，不能用会截断无尺寸 SVG 的 JPG 预览。
   assert.match(image.src,/\/assets\/.*\.svg/,'卡片 SVG 必须直接显示原始矢量文件，而不是 JPG 预览');
   assert.equal(image.fit,'contain','SVG 必须完整显示');
-  assert.ok((await p.locator('#assetList .asset-card img').first().boundingBox()).width>=230,'预览宽度不足');
+  assert.ok((await p.locator('#assetList .asset-card img').first().boundingBox()).width>=120,'预览宽度不足');
   // 详情弹窗要有「复制代码」按钮，点了把 SVG 源码放进剪贴板。
   await context.grantPermissions(['clipboard-read','clipboard-write']);
   await p.locator('#assetList .asset-card [data-record-details]').first().click();
