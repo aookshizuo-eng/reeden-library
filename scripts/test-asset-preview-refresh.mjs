@@ -43,7 +43,7 @@ const galleryBytes=Buffer.concat([
   Buffer.from([82,69,68,2]),
   storeZip([1,2,3].map((index)=>({name:`${index}.jpg`,bytes:png(300,420,[80+index*40,96,120])})).concat([{name:'meta.json',bytes:Buffer.from(JSON.stringify({name:'封面图集-刷新测试'}))}]))
 ]);
-// 居中 360×460 海报 + 灰色页面：模板最常见的样子，正好检验「整页缩进卡片」。
+// 360×460 主体与预览框比例不同，并有页面留边，便于检测裁切和留白。
 const htmlSource=`<!doctype html><meta charset="utf-8"><title>预览模板</title>
 <style>
   html,body{margin:0;height:100%;background:#e9e9e9;overflow:hidden;font-family:system-ui,sans-serif}
@@ -120,16 +120,17 @@ try{
       const frame=document.querySelector('#assetList .asset-html-frame');
       const iframe=frame.querySelector('iframe'), rect=iframe.getBoundingClientRect();
       const box=frame.getBoundingClientRect(), poster=iframe.contentDocument.querySelector('.poster').getBoundingClientRect();
-      const scale=rect.width/iframe.offsetWidth;
-      const left=rect.left+poster.x*scale,top=rect.top+poster.y*scale;
+      const sx=rect.width/iframe.offsetWidth,sy=rect.height/iframe.offsetHeight;
+      const left=rect.left+poster.x*sx,top=rect.top+poster.y*sy;
+      const innerLeft=box.left+frame.clientLeft,innerTop=box.top+frame.clientTop;
       return {cols:getComputedStyle(document.querySelector('#assetList')).gridTemplateColumns.split(' ').length,
-        covers:left<=box.left+1&&top<=box.top+1&&left+poster.width*scale>=box.right-1&&top+poster.height*scale>=box.bottom-1,
-        centered:Math.abs(left+poster.width*scale/2-box.left-box.width/2)<1&&Math.abs(top+poster.height*scale/2-box.top-box.height/2)<1,
+        edges:[left-innerLeft,top-innerTop,left+poster.width*sx-innerLeft-frame.clientWidth,top+poster.height*sy-innerTop-frame.clientHeight],
         scripts:iframe.sandbox.contains('allow-scripts')};
     });
     console.log(width,dims);
-    assert.ok(dims.covers&&dims.centered&&!dims.scripts);
-    if(width===390)assert.equal(dims.cols,3);
+    assert.ok(dims.edges.every(delta=>Math.abs(delta)<=1),`预览主体四边应贴齐且完整：${dims.edges}`);
+    assert.equal(dims.scripts,false);
+    assert.equal(dims.cols,width===390?3:7);
     if(process.env.SHOTS)await p.locator('#assetList').screenshot({path:process.env.SHOTS+'/fit-'+width+'.png'});
   }
   // 2) 刷新预览是「单个文件」的操作：点图集卡上的按钮只重画图集，

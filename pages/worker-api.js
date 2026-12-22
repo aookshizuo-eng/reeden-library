@@ -1626,6 +1626,7 @@ const BAIDU_UPLOAD_API = "https://d.pcs.baidu.com/rest/2.0/pcs/superfile2";
 const BAIDU_TOKEN_API = "https://openapi.baidu.com/oauth/2.0/token";
 const BAIDU_AUTHORIZE_API = "https://openapi.baidu.com/oauth/2.0/authorize";
 const BAIDU_BLOCK_SIZE = 4 * 1024 * 1024;
+const BAIDU_DIRECTORY_TIMEOUT = 8000;
 function baiduConfig(env) {
   // 百度个人应用只给网盘读权限，上传要企业资质。优先用「已经具备上传权限的客户端参数」
   // （OpenList 等开源工具公开的 OOB 参数，存为 secret），原应用凭据保留为可回退配置。
@@ -1649,11 +1650,19 @@ async function baiduFetch(url, options, fetchImpl, timeoutMs = 45000) {
   catch (error) {
     // 不将带令牌的上游 URL 或原始异常交给浏览器。
     const timeout = /timeout|abort/i.test(error?.name || "");
-    throw problem(timeout ? 504 : 502, timeout ? "百度网盘响应超时，请稍后重试" : "百度网盘连接中断，请稍后重试");
+    throw Object.assign(problem(timeout ? 504 : 502, timeout ? "百度网盘响应超时，请稍后重试" : "百度网盘连接中断，请稍后重试"), {baiduUpstream: true});
   }
 }
 async function baiduResponseJson(response, label) {
-  const text = await response.text();
+  if ([408, 425, 429, 500, 502, 503, 504].includes(response.status)) {
+    const retryAfter = response.headers.get("Retry-After");
+    await response.body?.cancel().catch(() => {});
+    throw Object.assign(problem(response.status, `${label}暂时不可用（百度 HTTP ${response.status}）`),
+      {baiduUpstream: true, upstreamStatus: response.status, retryAfter});
+  }
+  let text;
+  try { text = await response.text(); }
+  catch { throw Object.assign(problem(504, `${label}响应未读完，请稍后重试`), {baiduUpstream: true}); }
   let data;
   try { data = JSON.parse(text); } catch { throw problem(502, `${label}返回异常（HTTP ${response.status}），请稍后重试`); }
   if (!data || typeof data !== "object") throw problem(502, `${label}未返回有效数据`);
@@ -1721,9 +1730,9 @@ async function baiduRemoteDir(env, request, accessToken, fetchImpl, folderOverri
 async function baiduEnsureDir() {}
 // 百度目录接口每页最多 1000 条；库里有两千多个原包，只查第一页会在恢复时
 // 漏判已上传文件并重复上传。这里按 start 游标翻页，命中即停。
-async function baiduListPage(dir, start, accessToken, fetchImpl) {
+async function baiduListPage(dir, start, accessToken, fetchImpl, timeoutMs) {
   const query = new URLSearchParams({method: "list", access_token: accessToken, dir, start: String(start), limit: "1000", order: "name", desc: "0", web: "0"});
-  return baiduResponseJson(await baiduFetch(`${BAIDU_FILE_API}?${query}`, {method: "GET", headers: {"User-Agent": "pan.baidu.com"}}, fetchImpl), "百度目录查询");
+  return baiduResponseJson(await baiduFetch(`${BAIDU_FILE_API}?${query}`, {method: "GET", headers: {"User-Agent": "pan.baidu.com"}}, fetchImpl, timeoutMs), "百度目录查询");
 }
 async function baiduPageItems(data) { return Array.isArray(data.list) ? data.list : []; }
 // 备份目录的清单整份存进 R2（system/baidu-index-v1.json），不再只活在 isolate 内存里。
@@ -1827,13 +1836,17 @@ async function saveBaiduIndex(env, change) {
 }
 // 真翻一次目录并把结果落盘。翻页期间刚传进去的文件（at 比这次翻页起点新）会保留，
 // 避免「自己刚传的却看不见」。onItem 供「查看备份清单」顺带复用同一趟翻页。
-async function baiduIndexRefresh(env, dir, accessToken, fetchImpl, {onItem} = {}) {
+async function baiduIndexRefresh(env, dir, accessToken, fetchImpl, {onItem, timeBudget = Infinity} = {}) {
   const startedAt = Date.now(), listed = {};
   let truncated = false, failed = null;
   let start = 0;
   for (let page = 0; page < 20; page++) {
     let data;
-    try { data = await baiduListPage(dir, start, accessToken, fetchImpl); }
+    try {
+      const remaining = timeBudget - (Date.now() - startedAt);
+      if (remaining <= 0) throw problem(504, "百度目录核对超时，请稍后重试");
+      data = await baiduListPage(dir, start, accessToken, fetchImpl, Math.min(45000, remaining));
+    }
     catch (error) {
       // 目录还没建（首次备份）时百度回 -9/31066，等价于「目录是空的」。
       if (/-9|31066|31063|不存在/.test(error?.message || "")) break;
@@ -1851,7 +1864,7 @@ async function baiduIndexRefresh(env, dir, accessToken, fetchImpl, {onItem} = {}
     start += list.length;
   }
   // 一页都没读到才算失败；读到一半就用半份清单，但标记 truncated。
-  if (failed && !Object.keys(listed).length) throw failed;
+  if (failed && (Number.isFinite(timeBudget) || !Object.keys(listed).length)) throw failed;
   if (failed) truncated = true;
   const saved = await saveBaiduIndex(env, next => {
     const entry = next.dirs[dir] || {refreshed_at: 0, truncated: false, files: {}};
@@ -1907,13 +1920,16 @@ function baiduContentMatches(found, {size, sha256, md5, blockKey}) {
   return Boolean((wanted && found.sha === wanted) || (md5 && found.md5 === md5) ||
     (blockKey && found.blockKey === blockKey));
 }
-async function baiduFindFile(env, dir, name, accessToken, fetchImpl, expected) {
+async function baiduDirectoryIndex(env, dir, accessToken, fetchImpl) {
   const memo = await loadBaiduIndex(env);
   let entry = memo.data.dirs[dir];
   if (!entry || Date.now() - Number(entry.refreshed_at || 0) > BAIDU_INDEX_FRESH_MS) {
-    try { entry = await baiduIndexRefresh(env, dir, accessToken, fetchImpl); }
+    try { entry = await baiduIndexRefresh(env, dir, accessToken, fetchImpl, {timeBudget: BAIDU_DIRECTORY_TIMEOUT}); }
     catch (error) { if (!entry) throw error; }
   }
+  return entry;
+}
+function baiduMatchFile(entry, dir, name, expected) {
   const found = entry?.files?.[name];
   if (baiduContentMatches(found, expected)) return baiduIndexEntry(dir, name, found);
   // 目录在多台设备并发操作时可能由网盘自动改名，重试应返回实际路径。
@@ -1931,13 +1947,7 @@ async function baiduFindFile(env, dir, name, accessToken, fetchImpl, expected) {
   return null;
 }
 // 不管大小、也不管内容：只回答「这个名字在网盘里占着没有」，用来判断要不要改名。
-async function baiduFileExists(env, dir, name, accessToken, fetchImpl) {
-  const memo = await loadBaiduIndex(env);
-  let entry = memo.data.dirs[dir];
-  if (!entry || Date.now() - Number(entry.refreshed_at || 0) > BAIDU_INDEX_FRESH_MS) {
-    try { entry = await baiduIndexRefresh(env, dir, accessToken, fetchImpl); }
-    catch (error) { if (!entry) throw error; }
-  }
+function baiduFileExists(entry, dir, name) {
   const found = entry?.files?.[name];
   if (!found) return null;
   if (Date.now() - Number(found.at || 0) > BAIDU_INDEX_TRUST_MS) return null;
@@ -1945,9 +1955,19 @@ async function baiduFileExists(env, dir, name, accessToken, fetchImpl) {
 }
 // 「文件已存在」这类冲突必须按真实目录核对：清单可能是上传之前翻的，直接查清单
 // 会得到「没有这个文件」，于是把一次本已成功的上传判成失败。
-async function baiduFindFileFresh(env, dir, name, accessToken, fetchImpl) {
-  const entry = await baiduIndexRefresh(env, dir, accessToken, fetchImpl);
-  return baiduIndexEntry(dir, name, entry?.files?.[name]);
+async function baiduFindFileFresh(dir, name, accessToken, fetchImpl) {
+  const deadline = Date.now() + BAIDU_DIRECTORY_TIMEOUT;
+  let start = 0;
+  for (let page = 0; page < 20 && Date.now() < deadline; page++) {
+    const data = await baiduListPage(dir, start, accessToken, fetchImpl, Math.max(1, deadline - Date.now()));
+    const list = await baiduPageItems(data);
+    const found = list.find(item => Number(item?.isdir) === 0 &&
+      (item.server_filename || String(item.path || "").split("/").pop()) === name);
+    if (found) return found;
+    if (!list.length || !data.has_more) break;
+    start += list.length;
+  }
+  return null;
 }
 function baiduForm(fields) {
   const body = new URLSearchParams();
@@ -2014,12 +2034,13 @@ async function baiduPrecreateUpload(env, request, {name, size, md5, sha256, bloc
   if (!baiduValidPath(env, `${dir}/${name}`)) throw problem(400, "备份路径无效");
   const expected = {size, sha256, md5, matchContent:matchContent===true};
   if (!sha256) expected.blockKey = await baiduBlockKey(blocks);
+  const entry = await baiduDirectoryIndex(env, dir, accessToken, fetchImpl);
   const base = name.replace(/\.red$/i, "");
   let targetPath;
   for (const candidate of [name, `${base}-${md5.slice(0, 8)}.red`, `${base}-${sha256 || md5}.red`]) {
-    const found = await baiduFindFile(env, dir, candidate, accessToken, fetchImpl, expected);
+    const found = baiduMatchFile(entry, dir, candidate, expected);
     if (found) return {reused: true, accessToken, dir, path: found.path, item: found, reuseMode:"indexed"};
-    if (!await baiduFileExists(env, dir, candidate, accessToken, fetchImpl)) {
+    if (!baiduFileExists(entry, dir, candidate)) {
       targetPath = `${dir}/${candidate}`;
       break;
     }
@@ -2078,10 +2099,20 @@ async function baiduUploadChunk({accessToken, path, name, uploadid, partseq, byt
         throw problem(422, `${label}的 MD5 校验失败，原包已保留`);
       return {md5};
     }
-    const transient = response.status >= 500 || [429, 408].includes(response.status) || [-1, -3].includes(errno) || !data;
+    const transientHttp = response.status >= 500 || [429, 408].includes(response.status);
+    const transient = transientHttp || [-1, -3].includes(errno) || !data;
+    const retryAfter = response.headers.get("Retry-After");
+    if (transientHttp && retryAfter) {
+      // Let the browser wait without leaving a Worker request and a chunk
+      // buffer open, and carry the upstream status back to its diagnostics.
+      throw Object.assign(problem(response.status, `${label}暂时不可用（百度 HTTP ${response.status}）`),
+        {baiduStage: "part", upstreamStatus: response.status, retryAfter});
+    }
     if (!transient || attempt === 2) {
       const reason = String(data?.error_msg || data?.error_description || (data ? "上游拒绝此分片" : "上游返回异常")).slice(0, 160);
-      throw problem(transient ? 502 : 422, `${label}失败（${errno || response.status}）：${reason}`);
+      const status = transient ? (transientHttp ? response.status : 502) : 422;
+      throw Object.assign(problem(status, `${label}失败（${errno || response.status}）：${reason}`),
+        {baiduStage: "part", upstreamStatus: response.status});
     }
   }
 }
@@ -2089,7 +2120,13 @@ async function baiduCreateFile({accessToken, path, size, uploadid, blocks, fetch
   const fields = {path, size: String(size), isdir: "0", block_list: JSON.stringify(blocks), uploadid, rtype: "2",
     local_ctime: Math.floor(Date.now() / 1000), local_mtime: Math.floor(Date.now() / 1000), mode: "3"};
   const query = new URLSearchParams({method: "create", access_token: accessToken});
-  return baiduResponseJson(await baiduFetch(`${BAIDU_FILE_API}?${query}`, {method: "POST", headers: {"User-Agent": "pan.baidu.com", "Content-Type": "application/x-www-form-urlencoded"}, body: baiduForm(fields)}, fetchImpl), "百度创建文件");
+  try {
+    return await baiduResponseJson(await baiduFetch(`${BAIDU_FILE_API}?${query}`, {method: "POST", headers: {"User-Agent": "pan.baidu.com", "Content-Type": "application/x-www-form-urlencoded"}, body: baiduForm(fields)}, fetchImpl), "百度合并文件");
+  } catch (error) {
+    error.baiduStage = "merge";
+    if (!error.upstreamStatus && error.baiduUpstream && [502, 504].includes(error.status)) error.message = `百度合并文件：${error.message}`;
+    throw error;
+  }
 }
 async function baiduAcceptFile(env, item, {path, size, sha256, md5, blocks}) {
   const dir = path.slice(0, path.lastIndexOf("/"));
@@ -2112,26 +2149,30 @@ async function baiduAcceptFile(env, item, {path, size, sha256, md5, blocks}) {
 async function baiduCreateFileIdempotent(env, params) {
   const {accessToken, path, size, sha256, md5, blocks, fetchImpl} = params;
   const dir = path.slice(0, path.lastIndexOf("/")), name = path.split("/").pop();
-  // Worker 已写入清单但响应丢失时，直接返回原回执。不同内容始终交给百度校验分片表。
-  const known = await baiduFindFile(env, dir, name, accessToken, fetchImpl, {size, sha256, md5});
+  // begin already checked the directory. Finishing only needs a cached receipt
+  // when a response was lost, even if the daily directory refresh is due.
+  const entry = (await loadBaiduIndex(env)).data.dirs[dir];
+  const known = baiduMatchFile(entry, dir, name, {size, sha256, md5, blockKey: !md5 ? await baiduBlockKey(blocks) : undefined});
   if (known) return known;
   let created;
   try { created = await baiduCreateFile(params); }
   catch (error) {
     const conflict = /已存在|31061|31062|31358|conflict/i.test(error?.message || "");
-    if (!conflict && error.status < 500) throw error;
+    if (!conflict && !(error.status >= 500)) throw error;
     // 也处理「百度已写入，返回 Worker 前断开」。仅同名同大小不能证明同一份文件。
     let found;
-    try { found = await baiduFindFileFresh(env, dir, name, accessToken, fetchImpl); }
+    try { found = await baiduFindFileFresh(dir, name, accessToken, fetchImpl); }
     catch { throw error; }
     if (!found?.fs_id || Number(found.size) !== size ||
-        !(found.sha256 && sha256 ? found.sha256 === sha256 : md5 && (found.md5 === md5 || found.remoteMd5 === md5))) {
-      if (conflict || found) throw problem(409, "网盘存在同名文件，无法核对内容，已保留原包，请重试");
+        !(found.sha256 && sha256 ? String(found.sha256).toLowerCase() === sha256 :
+          md5 && String(found.content_md5 || found.md5 || "").toLowerCase() === md5)) {
+      if (conflict || found) throw Object.assign(problem(409, "网盘存在同名文件，无法核对内容，已保留原包，请重试"), {baiduStage: "reconcile"});
       throw error;
     }
     created = found;
   }
-  return baiduAcceptFile(env, created, params);
+  try { return await baiduAcceptFile(env, created, params); }
+  catch (error) { error.baiduStage = "receipt"; throw error; }
 }
 async function baiduReadPart(request, expectedSize) {
   const length = Number(request.headers.get("Content-Length"));
@@ -2228,9 +2269,10 @@ async function baiduRoutes(request, env, url, fetchImpl) {
     await baiduEnsureDir(dir, accessToken, fetchImpl);
     const expected = Number(payload?.size) || 0, expectedSha = String(payload?.sha256 || "").toLowerCase();
     const expectedMd5 = String(payload?.md5 || "").toLowerCase();
-    const matched = payload.matchContent===true && expectedSha && expectedMd5 && await baiduFindFile(env, dir, name, accessToken, fetchImpl,
+    const entry = await baiduDirectoryIndex(env, dir, accessToken, fetchImpl);
+    const matched = payload.matchContent===true && expectedSha && expectedMd5 && baiduMatchFile(entry, dir, name,
       {size:expected, sha256:expectedSha, md5:expectedMd5, matchContent:true});
-    const found = matched || await baiduFileExists(env, dir, name, accessToken, fetchImpl);
+    const found = matched || baiduFileExists(entry, dir, name);
     const sizeOk = Boolean(found?.fs_id && expected > 0 && Number(found.size) === expected);
     const shaOk = expectedSha ? found?.sha256 === expectedSha && (!expectedMd5 || !found?.md5 || found.md5 === expectedMd5) :
       /^[a-f0-9]{32}$/.test(expectedMd5) && found?.md5 === expectedMd5;
@@ -2568,7 +2610,14 @@ async function routeRequest(request, env, fetchImpl = fetch) {
 
 export async function handle(request,env,fetchImpl = fetch) {
   const fetcher = typeof fetchImpl === "function" ? fetchImpl : fetch;
-  try{return await routeRequest(request,env,fetcher);}catch(error){return json({error:error?.message||'请求失败'},error?.status||500,request,env);}
+  try { return await routeRequest(request,env,fetcher); }
+  catch (error) {
+    const body = {error: error?.message || "请求失败"};
+    if (error?.baiduStage) body.stage = error.baiduStage;
+    if (error?.upstreamStatus) body.upstreamStatus = error.upstreamStatus;
+    const headers = error?.retryAfter ? {"Retry-After": error.retryAfter, "Access-Control-Expose-Headers": "Retry-After"} : {};
+    return json(body, error?.status || 500, request, env, headers);
+  }
 }
 export default {fetch: handle};
 

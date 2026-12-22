@@ -43,19 +43,28 @@ await context.addInitScript(() => {
 const p = await context.newPage(); p.on('pageerror', e => errors.push(e.message));
 // 原包走 begin/part/finish 分片直传：首次 begin 用 4xx 直接失败（5xx 会自动重试，
 // 那样计数就说不清「到底重传了几次」），重试时再正常受理。
-let begins = 0;
+const mergeFailure = process.argv.includes('--merge-503');
+let begins = 0, partsSent = 0, finishes = 0;
 await p.route('**/api/backup/baidu/status', async route => route.fulfill({status: 200, contentType: 'application/json', body: '{"ok":true,"connected":true,"name":"会员账号","expires_at":4102444800000}'}));
 await p.route('**/api/backup/baidu/check', async route => route.fulfill({status: 200, contentType: 'application/json', body: '{"ok":true,"exists":false,"matches":false}'}));
 await p.route('**/api/backup/baidu/begin', async route => {
   begins++;
-  if (begins === 1) return route.fulfill({status: 400, contentType: 'application/json', body: '{"ok":false,"error":"模拟首次上传失败"}'});
+  if (begins === 1 && !mergeFailure) return route.fulfill({status: 400, contentType: 'application/json', body: '{"ok":false,"error":"模拟首次上传失败"}'});
   const body = JSON.parse(route.request().postData() || '{}'), name = String(body.name || 'retry.red');
   const parts = Math.max(1, Math.ceil(Number(body.size) / (4 * 1024 * 1024)));
   return route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({ok: true, provider: 'baidu', reused: false, key: '/apps/RedGarden/Red-Garden-Backup/' + name, path: '/apps/RedGarden/Red-Garden-Backup/' + name, uploadid: 'up-retry', parts, bytes: Number(body.size)})});
 });
-await p.route('**/api/backup/baidu/part**', async route => route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({ok: true, partseq: Number(route.request().headers()['x-baidu-partseq']), bytes: Buffer.from(route.request().postDataBuffer() || []).length, md5: createHash('md5').update(route.request().postDataBuffer()).digest('hex')})}));
+await p.route('**/api/backup/baidu/part**', async route => {
+  partsSent++;
+  return route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({ok: true, partseq: Number(route.request().headers()['x-baidu-partseq']), bytes: Buffer.from(route.request().postDataBuffer() || []).length, md5: createHash('md5').update(route.request().postDataBuffer()).digest('hex')})});
+});
 await p.route('**/api/backup/baidu/finish', async route => {
+  finishes++;
   const body = JSON.parse(route.request().postData() || '{}');
+  assert.equal(body.uploadid, 'up-retry');
+  if (mergeFailure && finishes === 1) {
+    return route.fulfill({status: 503, contentType: 'text/html', headers: {'Retry-After': '20'}, body: '<html>Service unavailable</html>'});
+  }
   return route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({ok: true, provider: 'baidu', key: '/apps/RedGarden/Red-Garden-Backup/retry.red', path: '/apps/RedGarden/Red-Garden-Backup/retry.red', fs_id: 'fs-retry', bytes: Number(body.size), sha256: body.sha256, verified: true})});
 });
 await p.route('**/api/backup/123/**', async route => route.fulfill({status: 500, contentType: 'application/json', body: '{"ok":false,"error":"123 不应被调用"}'}));
@@ -70,7 +79,12 @@ try {
   await p.locator('#unifiedInput').setInputFiles([await make('百度备份重试')]);
   await p.waitForFunction(() => document.querySelectorAll('#reviewList .review-card').length === 1 && !document.querySelector('#pauseTransfer').offsetParent, {}, {timeout: 60000});
   await p.locator('#commitSelectedThemes').click();
-  await p.waitForFunction(() => (document.querySelector('#pan123BackupStatus')?.textContent || '').includes('模拟首次上传失败'), {}, {timeout: 45000});
+  const errorText = mergeFailure ? '合并分片时站点接口返回 HTTP 503' : '模拟首次上传失败';
+  await p.waitForFunction(msg => (document.querySelector('#pan123BackupStatus')?.textContent || '').includes(msg), errorText, {timeout: 45000});
+  if (mergeFailure) {
+    assert.match(await p.locator('#pan123BackupStatus').textContent(), /等待约 20 秒/);
+    assert.equal(finishes, 1, '长退避期间不应发起自动重试');
+  }
   assert.equal(await stashCount(), 1, '首次失败后原包字节必须落到本机暂存');
   assert.equal(await p.locator('#retryImportBackups').isVisible(),true);
   await p.reload();
@@ -80,7 +94,10 @@ try {
   await p.waitForSelector('#themeDialogBody [data-retry-123]', {state: 'visible', timeout: 10000});
   await p.locator('#themeDialogBody [data-retry-123]').click();
   await p.waitForFunction(() => (document.querySelector('#themeDialogStatus')?.textContent || '').includes('备份成功'), {}, {timeout: 45000});
-  assert.equal(begins, 2, '刷新后重试必须真的再上传一次');
+  assert.equal(begins, mergeFailure ? 1 : 2, '合并阶段的失败无需重新预上传');
+  assert.equal(partsSent, 1, '合并重试不得重新传已确认的分片');
+  assert.equal(finishes, mergeFailure ? 2 : 1);
+  assert.equal(await p.evaluate(() => localStorage.getItem('reeden-baidu-merge-checkpoints')), null);
   assert.equal(await p.locator('#localResumePanel').isVisible(),false,'补备份后清除原始恢复行');
   assert.equal(await stashCount(), 0, '备份成功后本机暂存必须清除');
   const record = await p.evaluate(async () => {
@@ -90,7 +107,8 @@ try {
   assert.ok(record?.original_baidu?.key, '重试成功后必须写回百度备份字段');
   assert.equal(record?.original_baidu_error, '');
   assert.deepEqual(errors, []);
-  console.log('PASS: 首次备份失败后刷新，重试仍能从本机暂存恢复原包并上传成功。');
+  console.log(mergeFailure ? 'PASS: 合并遇到 503 后刷新重试，同一会话合并成功，分片只上传一次。' :
+    'PASS: 首次备份失败后刷新，重试仍能从本机暂存恢复原包并上传成功。');
 } finally {
   await browser.close(); server.close();
 }

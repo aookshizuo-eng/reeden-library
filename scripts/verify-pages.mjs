@@ -164,7 +164,7 @@ for (const piece of ['const BAIDU_INDEX_KEY = "system/baidu-index-v1.json"', "as
   "async function saveBaiduIndex(", "async function baiduFindFileFresh(", "async function baiduCreateFileIdempotent(",
   "async function baiduRememberFile(", "const BAIDU_INDEX_TRUST_MS", "{onlyIf: memo.etag ? {etagMatches: memo.etag}",
   // 查重必须按内容比对：同名同大小但 sha 不同＝另一份内容，不能判「已备份」。
-  "async function baiduFileExists(", "const shaOk =", "found.sha && found.sha !== wanted",
+  "function baiduFileExists(", "const shaOk =", "found.sha && found.sha !== wanted",
   "sha: /^[a-f0-9]{64}$/.test(sha) ? sha : \"\""]) {
   if (!workerApi.includes(piece)) errors.push(`pages/worker-api.js 缺少百度目录清单持久化/按内容查重：${piece}`);
 }
@@ -173,10 +173,14 @@ if (/matches: Boolean\(found && \(!expected \|\| Number\(found.size\) === expect
   errors.push("pages/worker-api.js 的 check 又退回只看名字+大小，同名同大小但内容不同会被误判已备份");
 // 清单不能退回「每条主题都翻目录」：查重必须只读 R2 清单，命中时零百度请求。
 {
-  const start = workerApi.indexOf("async function baiduFindFile("), end = workerApi.indexOf("async function baiduFindFileFresh(", start);
+  const start = workerApi.indexOf("async function baiduDirectoryIndex("), end = workerApi.indexOf("async function baiduFindFileFresh(", start);
   const src = start >= 0 && end > start ? workerApi.slice(start, end) : "";
   if (!src.includes("loadBaiduIndex(")) errors.push("pages/worker-api.js 的查重没读 R2 清单，批量备份又变成每条主题翻 3 页");
   if (/baiduListPage\(/.test(src.replace(/baiduIndexRefresh\([^)]*\)/g, ""))) errors.push("pages/worker-api.js 的查重直接翻目录了，应该只比对 R2 清单");
+  const finish = workerApi.slice(workerApi.indexOf("async function baiduCreateFileIdempotent("),
+    workerApi.indexOf("async function baiduReadPart("));
+  if (!finish.includes("loadBaiduIndex(") || /baiduDirectoryIndex\(|baiduIndexRefresh\(/.test(finish))
+    errors.push("百度合并阶段应直接读取回执缓存，不能再次刷新整份目录");
 }
 // 自定义备份目录必须从 JSON 体里读（前端一直发 body.folder），否则设置里的目录被忽略。
 if (!workerApi.includes('folderOverride = ""') || !workerApi.includes("String(payload?.folder")) errors.push("pages/worker-api.js 忽略了前端传来的自定义备份目录");

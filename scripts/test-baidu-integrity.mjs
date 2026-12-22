@@ -35,15 +35,20 @@ async function scenario(opts = {}) {
     const method = query.get('method');
     const entry = {method, form: init.body instanceof URLSearchParams ? Object.fromEntries(init.body) : {}};
     calls.push(entry);
-    if (method === 'list') return Response.json({errno: 0, list: files, has_more: 0});
+    if (method === 'list') {
+      if (opts.list) return opts.list(entry, query);
+      return Response.json({errno: 0, list: files, has_more: 0});
+    }
     if (method === 'precreate') return Response.json({errno: 0, ...opts.precreate || {uploadid: 'session', return_type: 1}});
     if (method === 'upload') {
       const bytes = Buffer.from(await init.body.get('file').arrayBuffer());
       entry.bytes = bytes.length;
+      if (opts.upload) return opts.upload(entry);
       if (opts.timeout) throw new DOMException('timeout', 'TimeoutError');
       return Response.json({errno: 0, md5: opts.partMd5 ?? hash(bytes)});
     }
     if (method === 'create') {
+      if (opts.merge) return opts.merge(entry);
       if (opts.lost) {
         files.push({...receipt, md5: source.md5});
         throw new TypeError('connection reset');
@@ -57,7 +62,7 @@ async function scenario(opts = {}) {
       headers: {Origin: origin, Authorization: 'Bearer local', ...headers},
       body: Buffer.isBuffer(payload) ? payload : JSON.stringify(payload)});
     const response = await handle(request, env, upstream);
-    return {status: response.status, ...await response.json()};
+    return {status: response.status, retryAfter: response.headers.get('Retry-After'), ...await response.json()};
   }
   function part(bytes = data, headers = {}) {
     return post('part', bytes, {'X-Baidu-Path': encodeURIComponent(path), 'X-Baidu-Uploadid': 'session',
@@ -117,6 +122,16 @@ test('百度返回错误分片摘要时必须失败', async () => {
   assert.match(result.error, /MD5/);
 });
 
+test('百度分片服务带 Retry-After 时不在 Worker 密集重试', async () => {
+  const {part, calls} = await scenario({upload: () => new Response('<html>503</html>', {status: 503, headers: {'Retry-After': '6'}})});
+  const result = await part();
+  assert.equal(result.status, 503);
+  assert.equal(result.upstreamStatus, 503);
+  assert.equal(result.stage, 'part');
+  assert.equal(result.retryAfter, '6');
+  assert.deepEqual(calls.map(c => c.method), ['upload']);
+});
+
 test('拒绝截断分片、越界序号、目录穿越和负数文件长度', async () => {
   const {post, part, calls} = await scenario();
   assert.equal((await part(data.subarray(1))).status, 400);
@@ -152,6 +167,33 @@ test('create 响应丢失后凭网盘摘要补记，重发 finish 只返回已�
   assert.equal((await post('finish', finish)).verified, true);
   assert.equal((await post('finish', finish)).fs_id, receipt.fs_id);
   assert.equal(calls.filter(c => c.method === 'create').length, 1);
+});
+
+test('finish 遇到目录接口 503 仍能合并，成功重试无需翻目录', async () => {
+  const {post, calls} = await scenario({list: () => new Response('<html>503</html>', {status: 503})});
+  assert.equal((await post('finish', finish)).verified, true);
+  assert.equal((await post('finish', finish)).fs_id, receipt.fs_id);
+  assert.deepEqual(calls.map(c => c.method), ['create']);
+});
+
+test('合并 503 保留来源与退避提示，核对找到目标时不查后续目录页', async () => {
+  let available = false;
+  const {post, calls} = await scenario({
+    list: (_, query) => {
+      assert.equal(query.get('start'), '0');
+      return Response.json({errno: 0, list: available ? [{...receipt, md5: source.md5}] : [], has_more: 1});
+    },
+    merge: () => new Response('<html>503</html>', {status: 503, headers: {'Retry-After': '4'}}),
+  });
+  const error = await post('finish', finish);
+  assert.equal(error.status, 503);
+  assert.equal(error.upstreamStatus, 503);
+  assert.equal(error.stage, 'merge');
+  assert.equal(error.retryAfter, '4');
+  available = true;
+  const result = await post('finish', finish);
+  assert.equal(result.verified, true);
+  assert.deepEqual(calls.map(c => c.method), ['create', 'list', 'create', 'list']);
 });
 
 test('create 冲突时仅名字和大小相同不得误认', async () => {

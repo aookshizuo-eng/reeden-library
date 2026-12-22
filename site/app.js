@@ -1679,12 +1679,14 @@ async function flushPan123PendingResults(){
 async function persistPan123BackupResult(record,md5,result){
   const provider=String(result?.provider||backupProvider());
   const payload={theme_id:record.id,md5,result,provider};let lastError;
+  if(provider==='baidu')queuePan123Result(payload);
   for(let attempt=0;attempt<3;attempt++){
-    if(transferController?.signal.aborted)throw transferController.signal.reason;
     try{
+      if(transferController?.signal.aborted)throw transferController.signal.reason;
       const response=await transferFetch(apiUrl(resultEndpoint(provider)),{method:'POST',headers:requestHeaders({'Content-Type':'application/json'}),body:JSON.stringify(payload)},30000);
       const data=await response.json().catch(()=>({}));
       if(!response.ok||!data.ok||!data.item)throw new Error(data.error||`备份结果写回失败（HTTP ${response.status}）`);
+      if(provider==='baidu')saveQueuedPan123Results(queuedPan123Results().filter(item=>item.theme_id!==record.id||item.result?.key!==result.key));
       Object.assign(record,data.item);const current=state.themes.find(item=>item.id===record.id);if(current)Object.assign(current,data.item);updateCachedRecord(record);
       return data;
     }catch(error){
@@ -1862,6 +1864,20 @@ const BAIDU_PART_CONCURRENCY=4;
 const backupChecksums=new WeakMap();
 const backupBlobs=new WeakMap();
 const durableBackups=new WeakSet();
+const BAIDU_MERGE_CHECKPOINT_KEY='reeden-baidu-merge-checkpoints';
+function baiduMergeCheckpoint(key,save){
+  try{
+    const cutoff=Date.now()-30*60*1000;
+    const entries=JSON.parse(localStorage.getItem(BAIDU_MERGE_CHECKPOINT_KEY)||'[]')
+      .filter(item=>item?.at>cutoff&&typeof item.key==='string');
+    if(save===undefined)return entries.find(item=>item.key===key)||null;
+    const next=entries.filter(item=>item.key!==key);
+    if(save)next.push({key,uploadid:save.uploadid,path:save.path,at:Date.now()});
+    if(next.length)localStorage.setItem(BAIDU_MERGE_CHECKPOINT_KEY,JSON.stringify(next.slice(-100)));
+    else localStorage.removeItem(BAIDU_MERGE_CHECKPOINT_KEY);
+  }catch{}
+  return null;
+}
 async function hashOriginal(codec,bytes,label){
   if(backupChecksums.has(bytes))return backupChecksums.get(bytes);
   const onProgress=({completed,total})=>transferStage(`校验原包 ${completed}/${total} 片`,label);
@@ -1912,6 +1928,28 @@ async function backupOriginalToBaidu(record,codec,inMemoryBytes){
   const chunkSize=4*1024*1024,parts=blocks.length;
   transferStage('核对百度网盘分片',label);
   const payload={name:fileName,size:bytes.length,md5,sha256,blocks,folder,sliceMd5,matchContent:true};
+  const checkpointKey=JSON.stringify([apiBase,record.id,folder,fileName,sha256]);
+  const finish=async session=>{
+    transferStage('百度网盘正在合并分片',label);
+    try{
+      const receipt=await post('/api/backup/baidu/finish',{...payload,uploadid:session.uploadid,path:session.path},75000,3);
+      assertBackupReceipt(receipt,bytes.length,sha256);
+      baiduMergeCheckpoint(checkpointKey,null);
+      return receipt;
+    }catch(error){
+      // Keep the original upload ID across pause, reload and transient 5xx.
+      // A rejected session may be reopened through begin on the next retry.
+      if(error?.fatal)baiduMergeCheckpoint(checkpointKey,null);
+      throw error;
+    }
+  };
+  const waitingMerge=baiduMergeCheckpoint(checkpointKey);
+  if(waitingMerge?.uploadid&&waitingMerge.path){
+    const result=await finish(waitingMerge);
+    transferStage('保存备份记录',label);
+    await persistPan123BackupResult(record,md5,result);
+    return result;
+  }
   const began=await post('/api/backup/baidu/begin',payload,60000);
   let result=began;
   // Older Pages builds omit the verified flag and original digest on reuse.
@@ -1958,22 +1996,39 @@ async function backupOriginalToBaidu(record,codec,inMemoryBytes){
         if(part.partseq!==index||part.bytes!==chunk.length||String(part.md5||'').toLowerCase()!==blocks[index])throw new Error('分片长度、顺序或 MD5 校验失败');
         sent.set(index,chunk.length);finished++;progress();
       }catch(error){
-        failure ||= new Error(`第 ${index+1}/${parts} 片上传失败，${error.message||'连接中断'}`);
+        failure ||= Object.assign(new Error(`第 ${index+1}/${parts} 片上传失败，${error.message||'连接中断'}`),
+          {stage:'part',httpStatus:error?.httpStatus,upstreamStatus:error?.upstreamStatus});
       }
     });
     if(failure)throw failure;
+    if(finished===parts)baiduMergeCheckpoint(checkpointKey,began);
     if(transferSignal()?.aborted)throw transferSignal().reason;
-    transferStage('合并并核对网盘文件',label);
-    result=await post('/api/backup/baidu/finish',{...payload,uploadid:began.uploadid,path:began.path},120000,3);
+    result=await finish(began);
   }
   assertBackupReceipt(result,bytes.length,sha256);
   if(!began.reused)transferStage('保存备份记录',label);
   await persistPan123BackupResult(record,md5,result);
   return result;
 }
+function baiduRetryDelay(value){
+  if(!value)return 0;
+  const seconds=Number(value);
+  const delay=Number.isFinite(seconds)?seconds*1000:Date.parse(value)-Date.now();
+  return Number.isFinite(delay)?Math.max(0,delay):0;
+}
+function waitBackupRetry(ms,signal){
+  return new Promise((resolve,reject)=>{
+    if(signal?.aborted){reject(signal.reason);return;}
+    const onAbort=()=>{clearTimeout(timer);reject(signal.reason);};
+    const timer=setTimeout(()=>{signal?.removeEventListener('abort',onAbort);resolve();},ms);
+    signal?.addEventListener('abort',onAbort,{once:true});
+  });
+}
 async function baiduBackupRequest(path,options,timeout,{retryNetwork=true,attempts=3}={}){
   let lastError=null;
+  const step={begin:'准备上传',check:'核对原包',part:'上传分片',finish:'合并分片'}[path.split('/').pop()]||'备份';
   for(let attempt=0;attempt<attempts;attempt++){
+    let retryAfter=0;
     try{
       // Only Baidu parts compete for these slots. The timeout on
       // chunk uploads tracks inactivity, so a slow moving upload can finish.
@@ -1985,20 +2040,26 @@ async function baiduBackupRequest(path,options,timeout,{retryNetwork=true,attemp
           })
         : await transferFetch(apiUrl(path),options,timeout,read);
       if(response.ok&&data.ok)return data;
-      const message=data.error||`百度备份服务暂时不可用（HTTP ${response.status}），原包已保留，稍后重试即可`;
+      const message=data.error||`百度${step}时站点接口返回 HTTP ${response.status}，原包已保留`;
+      const failure=Object.assign(new Error(message),{stage:data.stage||step,httpStatus:response.status,upstreamStatus:data.upstreamStatus});
       if(!(response.status>=500||response.status===429||response.status===408||response.status===425||response.ok&&!data.error)){
-        const fatal=new Error(message);fatal.fatal=true;throw fatal;
+        failure.fatal=true;throw failure;
       }
-      lastError=new Error(message);
+      lastError=failure;
+      retryAfter=baiduRetryDelay(response.headers.get('Retry-After'));
     }catch(error){
       if(error?.fatal)throw error;
       if(transferController?.signal.aborted)throw error;
       if(!retryNetwork)throw error;
       lastError=error instanceof Error?error:new Error(String(error));
     }
+    if(retryAfter>15000){
+      lastError.message+=`，服务要求等待约 ${Math.ceil(retryAfter/1000)} 秒后重试`;
+      break;
+    }
     if(attempt+1<attempts){
-      transferStage(`连接中断，正在重试（${attempt+1}/${attempts-1}）`,transferState.current);
-      await new Promise(resolve=>setTimeout(resolve,500*(attempt+1)+Math.random()*400));
+      transferStage(`百度${step}暂未完成，正在重试（${attempt+1}/${attempts-1}）`,transferState.current);
+      await waitBackupRetry(Math.max(retryAfter,650*2**attempt)+Math.random()*400,transferSignal());
     }
   }
   throw lastError||new Error('百度备份请求未完成，原包已保留，稍后重试即可');
@@ -5714,11 +5775,9 @@ function fitHtmlPreviewFrame(frame){
     return;
   }
   const box=state.bounds,w=frame.clientWidth,h=frame.clientHeight;
-  if(!box||!w||!h)return;
-  const scale=(frame.classList.contains('is-compact')?Math.max:Math.min)(w/box.width,h/box.height);
-  const x=(w-box.width*scale)/2-box.left*scale;
-  const y=(h-box.height*scale)/2-box.top*scale;
-  preview.style.transform=`translate(${x}px,${y}px) scale(${scale})`;
+  if(!box?.width||!box.height||!w||!h)return;
+  const sx=w/box.width,sy=h/box.height;
+  preview.style.transform=`translate(${-box.left*sx}px,${-box.top*sy}px) scale(${sx},${sy})`;
   frame.classList.add('is-fitted');
 }
 function fitHtmlPreviews(root = document) {
