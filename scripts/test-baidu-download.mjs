@@ -41,6 +41,19 @@ assert.match(decodeURIComponent(response.headers.get('Content-Disposition')),/�
 assert.equal(response.headers.get('Cache-Control'),'private, no-store');
 assert.equal(calls.length,2,'download-link lookup and a streamed data request only');
 assert.ok(!response.headers.get('Content-Disposition').includes('baidu-secret'));
+const directBytes=Buffer.from('direct Baidu response bytes');
+const direct=await handle(new Request(url,{headers:{Origin:origin,Range:'bytes=4-11'}}),env,async(requestUrl,init)=>{
+  assert.equal(new URL(requestUrl).searchParams.get('path'),'/apps/RedGarden/Backup/原始文件名.red');
+  assert.equal(init.headers.Range,'bytes=4-11');
+  return new Response(directBytes.subarray(4,12),{status:206,headers:{
+    'Content-Type':'application/octet-stream','Content-Length':'8','Content-Range':`bytes 4-11/${directBytes.length}`,'Accept-Ranges':'bytes'
+  }});
+});
+assert.equal(direct.status,206,'HTTP 200/206 binary bytes must be streamed directly, not parsed as JSON');
+assert.equal(await direct.text(),directBytes.subarray(4,12).toString());
+const htmlError=await handle(new Request(url,{headers:{Origin:origin}}),env,async()=>new Response('<html>upstream error</html>',{status:200,headers:{'Content-Type':'text/html'}}));
+assert.equal(htmlError.status,502,'HTTP 200 HTML errors must not be downloaded as RED files');
+assert.match((await htmlError.json()).error,/文本而非文件/);
 const unauthorized=await handle(new Request(origin+'/api/download?provider=baidu&fs_id=123456'),env,upstream);
 assert.equal(unauthorized.status,401);
 const invalid=await handle(new Request(origin+'/api/download?provider=baidu&fs_id=not-numeric&access='+encodeURIComponent(ticket),{headers:{Origin:origin}}),env,upstream);

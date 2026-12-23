@@ -891,9 +891,24 @@ async function downloadBaiduOriginal(request, env, url, fetchImpl) {
     // title or author was edited later.
     const query = new URLSearchParams({method: "download", access_token: accessToken,
       path: remotePath, fsids: JSON.stringify([Number(fsid)])});
-    const data = await baiduResponseJson(
-      await baiduFetch(`${BAIDU_FILE_API}?${query}`, {method: "GET", headers: {"User-Agent": "pan.baidu.com"}}, fetchImpl),
-      "百度原包下载");
+    const rangeHeader = request.headers.get("Range");
+    const apiResponse = await baiduFetch(`${BAIDU_FILE_API}?${query}`, {
+      method: "GET",
+      headers: {"User-Agent": "pan.baidu.com", ...(rangeHeader ? {Range: rangeHeader} : {})}
+    }, fetchImpl);
+    const apiType = apiResponse.headers.get("Content-Type") || "";
+    // Depending on the Baidu edge and endpoint response, method=download may
+    // either return JSON with a dlink or follow through to the file bytes.
+    // Treating every HTTP 200 as JSON turned the latter into a fake parse error.
+    if (!/json/i.test(apiType)) {
+      if (/^(?:text\/|application\/(?:xml|problem\+json))/i.test(apiType)) {
+        const body = (await apiResponse.text()).slice(0, 240);
+        throw problem(502, `百度原包下载返回文本而非文件（HTTP ${apiResponse.status}）：${body.replace(/\s+/g, " ")}`);
+      }
+      if (!apiResponse.ok) throw problem(apiResponse.status, `百度原包下载失败（HTTP ${apiResponse.status}）`);
+      return baiduDownloadAttachment(request, env, apiResponse, name);
+    }
+    const data = await baiduResponseJson(apiResponse, "百度原包下载");
     const item = Array.isArray(data.list) ? data.list.find(row => String(row?.fs_id || "") === fsid) : null;
     let link;
     try { link = new URL(item?.dlink); } catch {}
@@ -903,7 +918,7 @@ async function downloadBaiduOriginal(request, env, url, fetchImpl) {
       throw problem(502, "百度没有返回有效的原包下载地址");
     const upstream = await baiduFetch(link.href, {
       method: "GET",
-      headers: {"User-Agent": "pan.baidu.com", ...(request.headers.has("Range") ? {Range: request.headers.get("Range")} : {})}
+      headers: {"User-Agent": "pan.baidu.com", ...(rangeHeader ? {Range: rangeHeader} : {})}
     }, fetchImpl, 45000);
     if (!upstream.ok) {
       if (upstream.status >= 500 || upstream.status === 429 || upstream.status === 408)
@@ -912,22 +927,30 @@ async function downloadBaiduOriginal(request, env, url, fetchImpl) {
       await upstream.body?.cancel().catch(() => {});
       throw problem(upstream.status, `百度原包下载失败（HTTP ${upstream.status}）`);
     }
-    const headers = new Headers(corsHeaders(request, env));
-    headers.set("Content-Type", "application/octet-stream");
-    headers.set("Cache-Control", "private, no-store");
-    headers.set("Referrer-Policy", "no-referrer");
-    headers.set("Accept-Ranges", upstream.headers.get("Accept-Ranges") || "bytes");
-    for (const header of ["Content-Length", "Content-Range"]) {
-      const value = upstream.headers.get(header);
-      if (value) headers.set(header, value);
+    const contentType = upstream.headers.get("Content-Type") || "";
+    if (/json|^text\/|xml/i.test(contentType)) {
+      const body = (await upstream.text()).slice(0, 240);
+      throw problem(502, `百度下载节点返回错误内容（HTTP ${upstream.status}）：${body.replace(/\s+/g, " ")}`);
     }
-    const ascii = name.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
-    headers.set("Content-Disposition", `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`);
-    return new Response(upstream.body, {status: upstream.status, headers});
+    return baiduDownloadAttachment(request, env, upstream, name);
   } catch (error) {
     if (error?.baiduUpstream) error.baiduStage = "download";
     throw error;
   }
+}
+function baiduDownloadAttachment(request, env, upstream, name) {
+  const headers = new Headers(corsHeaders(request, env));
+  headers.set("Content-Type", "application/octet-stream");
+  headers.set("Cache-Control", "private, no-store");
+  headers.set("Referrer-Policy", "no-referrer");
+  headers.set("Accept-Ranges", upstream.headers.get("Accept-Ranges") || "bytes");
+  for (const header of ["Content-Length", "Content-Range"]) {
+    const value = upstream.headers.get(header);
+    if (value) headers.set(header, value);
+  }
+  const ascii = name.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
+  headers.set("Content-Disposition", `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`);
+  return new Response(upstream.body, {status: upstream.status, headers});
 }
 async function downloadSelected(request, env, fetchImpl = fetch) {
   if (!originAllowed(request, env)) return json({error: "Origin 不在允许列表中"}, 403, request, env);
