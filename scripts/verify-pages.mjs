@@ -193,7 +193,8 @@ if (!app.includes("function baiduOriginalDownloadUrl(") || !app.includes("target
     !app.includes('originalDownload ?')) errors.push("主题详情缺少百度备份原包下载入口");
 if (!workerApi.includes("async function downloadBaiduOriginal(") ||
     !workerApi.includes('url.searchParams.get("provider") === "baidu"') ||
-    !workerApi.includes('method: "download"') || !workerApi.includes("return new Response(upstream.body"))
+    !workerApi.includes('method: "download"') || !workerApi.includes("return new Response(upstream.body") ||
+    !workerApi.includes("path: remotePath, fsids:"))
   errors.push("Worker 缺少百度原包的私有凭证流式下载");
 // Chinese theme names must be percent-decoded server-side, otherwise every
 // non-ASCII filename is rejected before the upload starts.

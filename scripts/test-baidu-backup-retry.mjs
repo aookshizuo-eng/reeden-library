@@ -111,6 +111,8 @@ try {
   const originalHref=await p.locator('#themeDialogBody .theme-dialog-actions a').filter({hasText:'下载原始包'}).getAttribute('href');
   assert.ok(originalHref?.includes('/api/download?')&&originalHref.includes('provider=baidu'),'百度原包应使用受保护的流式下载地址');
   assert.ok(originalHref.includes('fs_id=123456'),'原包下载链接必须使用回执中的文件 ID');
+  assert.equal(new URL(originalHref).searchParams.get('path'),'/apps/RedGarden/Red-Garden-Backup/retry.red',
+    '下载必须使用百度备份回执里的原始路径，不得按当前主题标题重新拼文件名');
   assert.deepEqual(errors, []);
   console.log(mergeFailure ? 'PASS: 合并遇到 503 后刷新重试，同一会话合并成功，分片只上传一次。' :
     'PASS: 首次备份失败后刷新，重试仍能从本机暂存恢复原包并上传成功。');

@@ -154,15 +154,15 @@ function downloadUrl(path, name = "") {
 }
 function baiduOriginalDownloadUrl(record) {
   const fsid=String(record?.original_baidu?.fs_id||'');
-  if(!/^\d{1,24}$/.test(fsid))return '';
-  const name=redDownloadLabel(record)+'.original.red';
+  const path=String(record?.original_baidu?.key||'');
+  if(!/^\d{1,24}$/.test(fsid)||!/^\/apps\/[^/]+\/[^/]+\/[^/]+\.red$/i.test(path))return '';
   const url=assetUrl('/api/download');
   if(!url)return '';
   try{
     const target=new URL(url,location.href);
     target.searchParams.set('provider','baidu');
     target.searchParams.set('fs_id',fsid);
-    target.searchParams.set('name',name);
+    target.searchParams.set('path',path);
     return target.href;
   }catch{return '';}
 }

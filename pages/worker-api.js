@@ -880,15 +880,17 @@ function streamZip(request, env, kind, entries, stamp) {
 }
 async function downloadBaiduOriginal(request, env, url, fetchImpl) {
   const fsid = String(url.searchParams.get("fs_id") || "");
-  const name = String(url.searchParams.get("name") || "theme.original.red")
-    .replace(/[\\/:*?"<>|\r\n\x00-\x1f]/g, "_").slice(0, 160) || "theme.original.red";
+  const remotePath = String(url.searchParams.get("path") || "");
+  if (!baiduValidPath(env, remotePath)) return json({error: "百度原包路径无效或已过期，请刷新主题详情"}, 400, request, env);
+  const name = remotePath.split("/").pop().replace(/[\\/:*?"<>|\r\n\x00-\x1f]/g, "_").slice(0, 160) || "theme.original.red";
   if (!/^\d{1,24}$/.test(fsid)) return json({error: "百度原包文件编号无效"}, 400, request, env);
   try {
     const accessToken = await baiduAccessToken(env, fetchImpl);
-    // XPan's download endpoint validates fsids as numeric JSON values. Passing
-    // the record's string ID as ["123"] is rejected with errno 31023
-    // ("param error, path"), while the same ID as [123] returns the dlink.
-    const query = new URLSearchParams({method: "download", access_token: accessToken, fsids: JSON.stringify([Number(fsid)])});
+    // Use both the immutable backup receipt path and its file ID. The path is
+    // the exact name actually sent to Baidu during upload, even if the theme
+    // title or author was edited later.
+    const query = new URLSearchParams({method: "download", access_token: accessToken,
+      path: remotePath, fsids: JSON.stringify([Number(fsid)])});
     const data = await baiduResponseJson(
       await baiduFetch(`${BAIDU_FILE_API}?${query}`, {method: "GET", headers: {"User-Agent": "pan.baidu.com"}}, fetchImpl),
       "百度原包下载");
