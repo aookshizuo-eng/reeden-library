@@ -65,7 +65,7 @@ await p.route('**/api/backup/baidu/finish', async route => {
   if (mergeFailure && finishes === 1) {
     return route.fulfill({status: 503, contentType: 'text/html', headers: {'Retry-After': '20'}, body: '<html>Service unavailable</html>'});
   }
-  return route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({ok: true, provider: 'baidu', key: '/apps/RedGarden/Red-Garden-Backup/retry.red', path: '/apps/RedGarden/Red-Garden-Backup/retry.red', fs_id: 'fs-retry', bytes: Number(body.size), sha256: body.sha256, verified: true})});
+  return route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({ok: true, provider: 'baidu', key: '/apps/RedGarden/Red-Garden-Backup/retry.red', path: '/apps/RedGarden/Red-Garden-Backup/retry.red', fs_id: '123456', bytes: Number(body.size), sha256: body.sha256, verified: true})});
 });
 await p.route('**/api/backup/123/**', async route => route.fulfill({status: 500, contentType: 'application/json', body: '{"ok":false,"error":"123 不应被调用"}'}));
 const stashCount = () => p.evaluate(async () => {
@@ -106,6 +106,11 @@ try {
   });
   assert.ok(record?.original_baidu?.key, '重试成功后必须写回百度备份字段');
   assert.equal(record?.original_baidu_error, '');
+  assert.equal(record?.original_baidu?.fs_id,'123456');
+  await p.waitForFunction(()=>[...(document.querySelectorAll('#themeDialogBody .theme-dialog-actions a'))].some(a=>a.textContent.includes('下载原始包')),{}, {timeout:10000});
+  const originalHref=await p.locator('#themeDialogBody .theme-dialog-actions a').filter({hasText:'下载原始包'}).getAttribute('href');
+  assert.ok(originalHref?.includes('/api/download?')&&originalHref.includes('provider=baidu'),'百度原包应使用受保护的流式下载地址');
+  assert.ok(originalHref.includes('fs_id=123456'),'原包下载链接必须使用回执中的文件 ID');
   assert.deepEqual(errors, []);
   console.log(mergeFailure ? 'PASS: 合并遇到 503 后刷新重试，同一会话合并成功，分片只上传一次。' :
     'PASS: 首次备份失败后刷新，重试仍能从本机暂存恢复原包并上传成功。');

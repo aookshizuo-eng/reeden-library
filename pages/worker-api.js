@@ -85,7 +85,8 @@ async function readTicket(env) {
 async function mayRead(request,env) {
   if (!privateLibrary(env) || checkWriteToken(request,env)) return true;
   const url=new URL(request.url);
-  if (!url.pathname.startsWith('/api/objects/') && url.pathname!=='/api/download') return false;
+  if (!url.pathname.startsWith('/api/objects/') && url.pathname!=='/api/download' &&
+      url.pathname!=='/api/backup/baidu/file') return false;
   const [expires,signature] = (url.searchParams.get('access') || '').split('.');
   if (!/^\d+$/.test(expires || '') || Number(expires)<Date.now() || Number(expires)>Date.now()+172800000 || !signature) return false;
   try { return await crypto.subtle.verify('HMAC',await readKey(env),base64Bytes(signature.replace(/-/g,'+').replace(/_/g,'/')),new TextEncoder().encode(expires)); } catch { return false; }
@@ -877,9 +878,57 @@ function streamZip(request, env, kind, entries, stamp) {
   headers.set("X-Reeden-Download-Files", String(entries.length));
   return new Response(stream, {status: 200, headers});
 }
-async function downloadSelected(request, env) {
+async function downloadBaiduOriginal(request, env, url, fetchImpl) {
+  const fsid = String(url.searchParams.get("fs_id") || "");
+  const name = String(url.searchParams.get("name") || "theme.original.red")
+    .replace(/[\\/:*?"<>|\r\n\x00-\x1f]/g, "_").slice(0, 160) || "theme.original.red";
+  if (!/^\d{1,24}$/.test(fsid)) return json({error: "百度原包文件编号无效"}, 400, request, env);
+  try {
+    const accessToken = await baiduAccessToken(env, fetchImpl);
+    const query = new URLSearchParams({method: "download", access_token: accessToken, fsids: JSON.stringify([fsid])});
+    const data = await baiduResponseJson(
+      await baiduFetch(`${BAIDU_FILE_API}?${query}`, {method: "GET", headers: {"User-Agent": "pan.baidu.com"}}, fetchImpl),
+      "百度原包下载");
+    const item = Array.isArray(data.list) ? data.list.find(row => String(row?.fs_id || "") === fsid) : null;
+    let link;
+    try { link = new URL(item?.dlink); } catch {}
+    const allowedHost = host => host === "pan.baidu.com" || host === "d.pcs.baidu.com" ||
+      host.endsWith(".baidupcs.com");
+    if (!link || link.protocol !== "https:" || !allowedHost(link.hostname))
+      throw problem(502, "百度没有返回有效的原包下载地址");
+    const upstream = await baiduFetch(link.href, {
+      method: "GET",
+      headers: {"User-Agent": "pan.baidu.com", ...(request.headers.has("Range") ? {Range: request.headers.get("Range")} : {})}
+    }, fetchImpl, 45000);
+    if (!upstream.ok) {
+      if (upstream.status >= 500 || upstream.status === 429 || upstream.status === 408)
+        throw Object.assign(problem(upstream.status, `百度原包下载暂时不可用（HTTP ${upstream.status}）`),
+          {baiduUpstream: true, upstreamStatus: upstream.status, retryAfter: upstream.headers.get("Retry-After")});
+      await upstream.body?.cancel().catch(() => {});
+      throw problem(upstream.status, `百度原包下载失败（HTTP ${upstream.status}）`);
+    }
+    const headers = new Headers(corsHeaders(request, env));
+    headers.set("Content-Type", "application/octet-stream");
+    headers.set("Cache-Control", "private, no-store");
+    headers.set("Referrer-Policy", "no-referrer");
+    headers.set("Accept-Ranges", upstream.headers.get("Accept-Ranges") || "bytes");
+    for (const header of ["Content-Length", "Content-Range"]) {
+      const value = upstream.headers.get(header);
+      if (value) headers.set(header, value);
+    }
+    const ascii = name.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
+    headers.set("Content-Disposition", `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`);
+    return new Response(upstream.body, {status: upstream.status, headers});
+  } catch (error) {
+    if (error?.baiduUpstream) error.baiduStage = "download";
+    throw error;
+  }
+}
+async function downloadSelected(request, env, fetchImpl = fetch) {
   if (!originAllowed(request, env)) return json({error: "Origin 不在允许列表中"}, 403, request, env);
   const url = new URL(request.url);
+  if (url.searchParams.get("provider") === "baidu")
+    return downloadBaiduOriginal(request, env, url, fetchImpl);
   const kinds = {theme: "theme", themes: "theme", font: "font", fonts: "font", asset: "asset", assets: "asset"};
   const kind = kinds[String(url.searchParams.get("kind") || "").toLowerCase()];
   if (!kind) return json({error: "下载类型必须是 theme / font / asset"}, 400, request, env);
@@ -2568,7 +2617,7 @@ async function routeRequest(request, env, fetchImpl = fetch) {
   if (url.pathname === "/api/themes" && request.method === "GET") return listRecords(request, env, "theme");
   if (url.pathname === "/api/fonts" && request.method === "GET") return listRecords(request, env, "font");
   if (url.pathname === "/api/assets" && request.method === "GET") return listRecords(request, env, "asset");
-  if (url.pathname === "/api/download" && request.method === "GET") return downloadSelected(request, env);
+  if (url.pathname === "/api/download" && request.method === "GET") return downloadSelected(request, env, fetchImpl);
   if (url.pathname === "/api/library" && request.method === "DELETE") return deleteLibraryRecords(request, env);
   if (url.pathname === "/api/library/batch-patch" && request.method === "POST") return batchPatchRecords(request, env);
   if (url.pathname === "/api/private/repack" && request.method === "POST") return repackPrivateRed(request, env);

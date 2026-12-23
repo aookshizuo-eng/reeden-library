@@ -120,7 +120,7 @@ let privateReadTicket='',privateReadTicketUntil=0;
 function assetUrl(path) {
   if(!path)return '';
   const value=apiUrl(path);
-  if(privateReadTicket && value.startsWith(apiBase+'/api/') && /\/api\/(objects\/|download)/.test(value)) {
+  if(privateReadTicket && value.startsWith(apiBase+'/api/') && /\/api\/(objects\/|download(?:[?#]|$)|backup\/baidu\/file(?:[?#]|$))/.test(value)) {
     const url=new URL(value);url.searchParams.set('access',privateReadTicket);return url.href;
   }
   return value;
@@ -151,6 +151,20 @@ function downloadUrl(path, name = "") {
     return `${url}${url.includes("?") ? "&" : "?"}download=1&name=${encodeURIComponent(safe)}`;
   }
   return url;
+}
+function baiduOriginalDownloadUrl(record) {
+  const fsid=String(record?.original_baidu?.fs_id||'');
+  if(!/^\d{1,24}$/.test(fsid))return '';
+  const name=redDownloadLabel(record)+'.original.red';
+  const url=assetUrl('/api/download');
+  if(!url)return '';
+  try{
+    const target=new URL(url,location.href);
+    target.searchParams.set('provider','baidu');
+    target.searchParams.set('fs_id',fsid);
+    target.searchParams.set('name',name);
+    return target.href;
+  }catch{return '';}
 }
 function updateRuntimeMode() {
   const label = $("#runtimeModeLabel");
@@ -5000,6 +5014,9 @@ function openThemeDialog(id) {
   const themeFile = theme.compressed_url || theme.library_url;
   const savedBy = theme.original_baidu?.key ? 'baidu' : theme.original_123?.key ? '123pan' : '';
   const backupError = originalBackupError(theme);
+  const originalDownload=theme.original_url
+    ? downloadUrl(theme.original_url,redDownloadLabel(theme)+'.original.red')
+    : baiduOriginalDownloadUrl(theme);
   const backup = savedBy ? `${savedBy === 'baidu' ? '百度网盘' : '123'} 已备份` : backupError ? `${backupProviderLabel()}备份失败` : `${backupProviderLabel()}未备份`;
   const tags = [...new Set([...themeCategoryList(theme), ...(theme.tags || [])])];
   const compressed = Number(theme.compressed_size || theme.bytes) || 0;
@@ -5016,7 +5033,7 @@ function openThemeDialog(id) {
       ${tags.length ? `<div class="theme-detail-tags">${tags.slice(0, 5).map(tag => `<span class="category-chip">${escapeHtml(tag)}</span>`).join('')}${tags.length > 5 ? `<span class="field-help">另 ${tags.length - 5} 项</span>` : ''}</div>` : ''}
       <div class="theme-dialog-actions">
         ${themeFile ? `<a class="primary-button" href="${escapeHtml(downloadUrl(themeFile, redDownloadLabel(theme) + '.red'))}">下载主题</a>` : ''}
-        ${theme.original_url ? `<a class="secondary-button" href="${escapeHtml(downloadUrl(theme.original_url, redDownloadLabel(theme) + '.original.red'))}">下载原始包</a>` : ''}
+        ${originalDownload ? `<a class="secondary-button" href="${escapeHtml(originalDownload)}">下载原始包</a>` : ''}
         ${themeFile && !savedToCloud(theme) ? '<button class="secondary-button" id="themeDialogSync" type="button">同步到 R2</button>' : ''}
       </div>
       <p class="operation-status" id="themeDialogStatus" role="status" hidden></p>

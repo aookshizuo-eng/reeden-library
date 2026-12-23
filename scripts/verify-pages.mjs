@@ -189,6 +189,12 @@ for (const route of ['"/api/library" && request.method === "DELETE"', '"/api/pri
 }
 if (!workerApi.includes("function streamZip") || !workerApi.includes("zipEndOfCentralDirectory")) errors.push("pages/worker-api.js 缺少流式 ZIP 打包实现");
 if (!workerApi.includes('searchParams.get("download")') || !workerApi.includes("Content-Disposition", 600)) errors.push("pages/worker-api.js 未给 download=1 对象附 Content-Disposition，APK 点击下载只会跳转被拦");
+if (!app.includes("function baiduOriginalDownloadUrl(") || !app.includes("target.searchParams.set('provider','baidu')") ||
+    !app.includes('originalDownload ?')) errors.push("主题详情缺少百度备份原包下载入口");
+if (!workerApi.includes("async function downloadBaiduOriginal(") ||
+    !workerApi.includes('url.searchParams.get("provider") === "baidu"') ||
+    !workerApi.includes('method: "download"') || !workerApi.includes("return new Response(upstream.body"))
+  errors.push("Worker 缺少百度原包的私有凭证流式下载");
 // Chinese theme names must be percent-decoded server-side, otherwise every
 // non-ASCII filename is rejected before the upload starts.
 if (!workerApi.includes("function headerText") || !workerApi.includes('headerText(request.headers.get("X-Pan123-Filename"))')) errors.push("pages/worker-api.js 未解码百分号编码的 123 文件名，中文主题会备份失败");
