@@ -885,7 +885,10 @@ async function downloadBaiduOriginal(request, env, url, fetchImpl) {
   if (!/^\d{1,24}$/.test(fsid)) return json({error: "百度原包文件编号无效"}, 400, request, env);
   try {
     const accessToken = await baiduAccessToken(env, fetchImpl);
-    const query = new URLSearchParams({method: "download", access_token: accessToken, fsids: JSON.stringify([fsid])});
+    // XPan's download endpoint validates fsids as numeric JSON values. Passing
+    // the record's string ID as ["123"] is rejected with errno 31023
+    // ("param error, path"), while the same ID as [123] returns the dlink.
+    const query = new URLSearchParams({method: "download", access_token: accessToken, fsids: JSON.stringify([Number(fsid)])});
     const data = await baiduResponseJson(
       await baiduFetch(`${BAIDU_FILE_API}?${query}`, {method: "GET", headers: {"User-Agent": "pan.baidu.com"}}, fetchImpl),
       "百度原包下载");

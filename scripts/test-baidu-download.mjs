@@ -18,7 +18,10 @@ const upstream=async(url,init)=>{
   if(parsed.hostname==='pan.baidu.com'){
     assert.equal(parsed.searchParams.get('method'),'download');
     assert.equal(parsed.searchParams.get('access_token'),'baidu-secret');
-    assert.deepEqual(JSON.parse(parsed.searchParams.get('fsids')),['123456']);
+    const fsids=JSON.parse(parsed.searchParams.get('fsids'));
+    if(fsids.some(value=>typeof value!=='number'))
+      return Response.json({errno:31023,error_msg:'param error, path'});
+    assert.deepEqual(fsids,[123456],'XPan download requires numeric fs_ids, not quoted strings');
     return Response.json({errno:0,list:[{fs_id:123456,dlink:'https://d.pcs.baidu.com/file/download?token=short-lived'}]});
   }
   assert.equal(parsed.hostname,'d.pcs.baidu.com');
