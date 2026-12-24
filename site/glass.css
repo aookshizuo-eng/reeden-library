@@ -324,3 +324,12 @@ button.primary-button:enabled:hover,button[data-variant=default]:enabled:hover {
 :root[data-theme="dark"] .mobile-tabs { background: rgba(28, 39, 52, .94); }
 :root[data-theme="dark"] .mobile-more { background: rgba(28, 39, 52, .98); }
 :root[data-theme="dark"] .catalog-controls .catalog-select { background-color: transparent; }
+:root[data-theme="dark"] .toast {
+  background: #2a3a50;
+  color: #f3f7ff;
+  border: 1px solid rgba(190, 211, 240, .28);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, .42);
+}
+:root[data-theme="dark"] #transferProgress.is-complete,
+:root[data-theme="dark"] .job-card.is-complete { background: #243a4b; }
+:root[data-theme="dark"] .catalog-controls .library-actions [data-catalog-selection] { background: rgba(53, 70, 91, .88); }

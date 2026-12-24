@@ -195,6 +195,12 @@ public final class MainActivity extends Activity {
             }
         } catch (Exception ignored) {
         }
+        // 「用 APK 打开」走 ACTION_VIEW / ACTION_SEND，不经过 WebView 的
+        // 文件选择器回调。此前这里只登记了 cache 副本，网页上传完成后
+        // 传回原文件名和大小，deleteFiles() 找不到对应的原始 content URI，
+        // 就会提示“这次选择里没有这个文件”。把分享来源登记到同一张
+        // 删除映射里，后续仍由原生层按文件名和大小核对后删除原文件。
+        rememberPickedDocuments(new Uri[]{uri});
         return true;
     }
 
