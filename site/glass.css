@@ -258,3 +258,69 @@ button.primary-button:enabled:hover,button[data-variant=default]:enabled:hover {
 #assetList .asset-preview-button.is-svg,#recordDialog .asset-preview-button.is-svg{
   background:repeating-conic-gradient(#e5e7ef 0 25%,#f7f8fc 0 50%) 0 0/24px 24px
 }
+
+/* 暗色模式只替换玻璃层的明度，保留现有尺寸、间距和布局。 */
+:root[data-theme="dark"] {
+  --frost: linear-gradient(125deg, rgba(36, 47, 61, .94), rgba(25, 33, 43, .88));
+  --glint: inset 0 1px 0 rgba(255, 255, 255, .12);
+  --lift: 0 10px 30px -14px rgba(0, 0, 0, .62);
+  --key: linear-gradient(120deg, #b9d1ff, #8fb5ff);
+}
+:root[data-theme="dark"] .sidebar,
+:root[data-theme="dark"] .mobile-tabs,
+:root[data-theme="dark"] .mobile-more,
+:root[data-theme="dark"] .catalog-bulk.has-selection,
+:root[data-theme="dark"] .catalog-controls,
+:root[data-theme="dark"] .file-picker,
+:root[data-theme="dark"] .import-options,
+:root[data-theme="dark"] .compression-settings,
+:root[data-theme="dark"] #transferProgress,
+:root[data-theme="dark"] .settings-section,
+:root[data-theme="dark"] .empty-state,
+:root[data-theme="dark"] .job-card,
+:root[data-theme="dark"] .local-resume-panel {
+  border-color: rgba(184, 204, 232, .2);
+}
+:root[data-theme="dark"] .nav-item:hover { background: rgba(150, 178, 220, .12); }
+:root[data-theme="dark"] .nav-item.is-active,
+:root[data-theme="dark"] .library-actions .density-option.is-active,
+:root[data-theme="dark"] .tab-item.is-active {
+  color: var(--text); background: linear-gradient(rgba(64, 81, 105, .95), rgba(47, 62, 82, .9));
+  box-shadow: var(--glint), 0 3px 9px rgba(0, 0, 0, .25);
+}
+:root[data-theme="dark"] #addThemeButton,
+:root[data-theme="dark"] [data-slot="button"][data-variant="default"],
+:root[data-theme="dark"] .primary-button { color: #142132; }
+:root[data-theme="dark"] .catalog-controls .library-search > input,
+:root[data-theme="dark"] .catalog-select,
+:root[data-theme="dark"] .library-actions .density-toggle,
+:root[data-theme="dark"] input[data-slot="input"]:not([type="checkbox"]) {
+  border-color: rgba(184, 204, 232, .22); background-color: rgba(24, 33, 44, .84); color: var(--text);
+}
+:root[data-theme="dark"] .catalog-controls .library-search > input:focus,
+:root[data-theme="dark"] .catalog-select:focus { background: #263445; }
+:root[data-theme="dark"] [data-slot="button"][data-variant="outline"],
+:root[data-theme="dark"] .secondary-button {
+  background: linear-gradient(rgba(55, 69, 88, .94), rgba(40, 52, 68, .9));
+  border-color: rgba(184, 204, 232, .24); color: var(--text);
+}
+:root[data-theme="dark"] [data-slot="button"][data-variant="outline"]:hover,
+:root[data-theme="dark"] .secondary-button:hover { background: #34465d; }
+:root[data-theme="dark"] .catalog-grid .theme-card,
+:root[data-theme="dark"] .catalog-grid .font-card,
+:root[data-theme="dark"] .catalog-grid .asset-card,
+:root[data-theme="dark"] .review-card {
+  border-color: rgba(184, 204, 232, .18);
+  background: linear-gradient(150deg, rgba(43, 56, 73, .94), rgba(31, 42, 56, .9));
+}
+:root[data-theme="dark"] .catalog-grid .is-selected { background: #2b3b50; }
+:root[data-theme="dark"] .unified-drop-zone { background: linear-gradient(150deg, rgba(55, 73, 98, .62), rgba(36, 50, 70, .58)); }
+:root[data-theme="dark"] #reviewToolbar { background: rgba(29, 39, 52, .88); border-color: rgba(184, 204, 232, .2); }
+:root[data-theme="dark"] #reviewToolbar [data-variant="outline"],
+:root[data-theme="dark"] .modal-actions [data-variant="outline"] { color: var(--text); background: #2c3b4f; border-color: var(--border); }
+:root[data-theme="dark"] button[data-variant="destructive"],
+:root[data-theme="dark"] button.danger-button { background: #4a2631; color: #ffb3bf; border-color: #713847; }
+:root[data-theme="dark"] dialog[open] { background: #202b39; border-color: var(--border); }
+:root[data-theme="dark"] .mobile-tabs { background: rgba(28, 39, 52, .94); }
+:root[data-theme="dark"] .mobile-more { background: rgba(28, 39, 52, .98); }
+:root[data-theme="dark"] .catalog-controls .catalog-select { background-color: transparent; }

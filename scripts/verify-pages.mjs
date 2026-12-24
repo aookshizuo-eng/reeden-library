@@ -42,6 +42,10 @@ const entryAssets = [...emittedHtml.matchAll(/(?:src|href)="\.\/(assets\/[^"]+)"
 if (!entryAssets.some(file => file.endsWith(".js")) || !entryAssets.some(file => file.endsWith(".css"))) {
   errors.push("构建产物缺少相对路径的 React 或 CSS 入口");
 }
+if (!app.includes('const THEME_MODE_KEY = "reeden-theme-mode"') || !app.includes("function applyThemeMode")) errors.push("前端缺少夜间模式切换与持久化逻辑");
+if (!html.includes('id="themeModeSelect"') || !html.includes("value=\"dark\"")) errors.push("设置页缺少夜间模式选择控件");
+if (!css.includes(':root[data-theme="dark"]')) errors.push("样式缺少夜间模式变量覆盖");
+if (!uiCss.includes(':root[data-theme="dark"]')) errors.push("界面控件缺少夜间模式适配");
 await Promise.all(entryAssets.map(file => readFile(path.join(target, file))));
 if (process.argv.includes("--cloudflare")) {
   for (const file of ["_worker.js", "worker-api.js"]) {

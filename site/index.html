@@ -5,6 +5,16 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="description" content="浏览、导入和管理 Reeden 主题、字体与收藏" />
     <title>Red Garden · Reeden 资产库</title>
+    <script>
+      (() => {
+        try {
+          const mode = localStorage.getItem("reeden-theme-mode") || "system";
+          const dark = mode === "dark" || (mode === "system" && window.matchMedia?.("(prefers-color-scheme: dark)").matches);
+          document.documentElement.dataset.theme = dark ? "dark" : "light";
+          document.documentElement.dataset.themeMode = mode;
+        } catch {}
+      })();
+    </script>
   </head>
   <body>
     <div id="root"><p role="status">正在打开 Reeden 资源库…</p></div>

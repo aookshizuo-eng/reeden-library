@@ -1,5 +1,32 @@
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
+const THEME_MODE_KEY = "reeden-theme-mode";
+const THEME_MODES = new Set(["system", "light", "dark"]);
+let themeMediaQuery;
+function getThemeMode() {
+  try {
+    const saved = localStorage.getItem(THEME_MODE_KEY);
+    return THEME_MODES.has(saved) ? saved : "system";
+  } catch { return "system"; }
+}
+function systemPrefersDark() {
+  return Boolean(window.matchMedia?.("(prefers-color-scheme: dark)").matches);
+}
+function applyThemeMode(mode = getThemeMode(), persist = false) {
+  const next = THEME_MODES.has(mode) ? mode : "system";
+  const dark = next === "dark" || (next === "system" && systemPrefersDark());
+  document.documentElement.dataset.theme = dark ? "dark" : "light";
+  document.documentElement.dataset.themeMode = next;
+  document.documentElement.style.colorScheme = dark ? "dark" : "light";
+  const select = $("#themeModeSelect");
+  if (select && select.value !== next) select.value = next;
+  if (persist) try { localStorage.setItem(THEME_MODE_KEY, next); } catch {}
+}
+applyThemeMode();
+themeMediaQuery = window.matchMedia?.("(prefers-color-scheme: dark)");
+themeMediaQuery?.addEventListener?.("change", () => {
+  if (getThemeMode() === "system") applyThemeMode("system");
+});
 // GitHub Pages mode can point this static UI at a separate sync API without
 // putting any R2 credential in the browser. The local Python service remains
 // the default when no API base is configured.
@@ -8873,6 +8900,7 @@ async function disconnectBaiduBackup(){
   refreshSettingsControls();operationMessage(output,'已断开百度网盘。库里已备份的记录不会被删除。');
 }
 $('#settingsBackupBaiduEnabled').addEventListener('change',event=>setBackupBaiduEnabled(event.target.checked));
+$('#themeModeSelect')?.addEventListener('change', event => applyThemeMode(event.target.value, true));
 $('#baiduBackupFolder').addEventListener('change',()=>{
   try{localStorage.setItem(BAIDU_FOLDER_STORAGE_KEY,$('#baiduBackupFolder').value.trim()||'Red-Garden-Backup');}catch{}
   operationMessage($('#baiduBackupStatus'),'备份目录已保存。');

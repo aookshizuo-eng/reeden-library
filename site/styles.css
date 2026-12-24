@@ -30,6 +30,28 @@
   --serif: "Iowan Old Style", "Palatino Linotype", "Songti SC", Georgia, serif;
   color-scheme: light;
 }
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --ground: #11161b;
+  --frame: #171d24;
+  --surface: #1a2129;
+  --raised: #202832;
+  --active: #2b3440;
+  --border: #394452;
+  --rule: #2c3642;
+  --control: #8491a2;
+  --text: #f1f4f7;
+  --muted: #b1bbc7;
+  --faint: #8d99a8;
+  --accent: #b9d1ff;
+  --accent-deep: #8fb5ff;
+  --accent-soft: #2b3a50;
+  --signal: #f08aa0;
+  --clay: var(--accent);
+  --positive: #7fd3a5;
+  --warning: #e8ba70;
+  --danger: #ff8c98;
+}
 
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
@@ -105,6 +127,7 @@ h3 { font-size: 14.5px; line-height: 1.35; margin-bottom: 4px; font-weight: 600;
 .static-mode-note { margin: 12px 0 0; color: var(--faint); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
 .static-api-panel { display: grid; gap: 10px; align-content: start; }
 .static-api-panel input { width: 100%; }
+.appearance-choice { display: grid; gap: 7px; font-size: 13px; max-width: 280px; }
 
 /* ---------- 导入 ---------- */
 .ingest-panel {

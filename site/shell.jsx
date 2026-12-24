@@ -209,6 +209,12 @@ export default function Shell() {
         <section className="view settings-view" id="storageView" data-view-panel="storage" hidden>
           <div className="title-row"><h1 tabIndex={-1}>设置</h1><div className="title-meta"><span id="storageState">正在读取配置</span></div></div>
           <div className="settings-stack">
+            <section className="settings-section" id="appearanceSettings">
+              <div className="settings-section-heading"><h2>外观</h2><p>调整资源库的明暗显示。</p></div>
+              <div className="settings-content">
+                <label className="appearance-choice">主题模式<select id="themeModeSelect" defaultValue="system"><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select></label>
+              </div>
+            </section>
             <section className="settings-section">
               <div className="settings-section-heading"><h2>资源库连接</h2><p id="storageDestination">主题、字体和收藏共用一个私有库。</p></div>
               <div className="settings-content"><p className="operation-status" id="apiBaseStatus" role="status"></p>
