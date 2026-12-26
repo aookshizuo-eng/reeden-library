@@ -1932,11 +1932,30 @@ function assertBackupReceipt(result,size,sha256){
     throw new Error('百度网盘未返回匹配的文件编号、大小和内容校验值，已保留原包，请重试');
   }
 }
+// 百度 path 对部分 emoji/非 BMP 字符会返回 31023。原始文件名仍保存在
+// 记录和 R2 中，这个名字只用于百度端。算法与 Worker 同步，摘要后缀避免
+// 清洗后不同文件名撞名。
+function baiduSafeBackupFilename(raw,digest=''){
+  let name=String(raw||'').normalize('NFC').trim(),stem=name.replace(/\.red$/i,''),changed=false;
+  stem=Array.from(stem,char=>{
+    const cp=char.codePointAt(0);
+    if(cp>0xffff||(cp>=0xfe00&&cp<=0xfe0f)||cp===0x200d||cp<0x20||/[\\/:*?"<>|]/.test(char)){
+      changed=true;return cp===0x200d||(cp>=0xfe00&&cp<=0xfe0f)?'':'_';
+    }
+    return char;
+  }).join('').replace(/\s+$/g,'');
+  if(!stem){stem='theme';changed=true;}
+  stem=stem.slice(0,180).replace(/[. ]+$/g,'')||'theme';
+  const suffix=String(digest||'').toLowerCase().match(/[a-f0-9]{8}/)?.[0];
+  if(changed&&suffix)stem=`${stem}-${suffix}`.slice(0,180);
+  return `${stem}.red`;
+}
 async function backupOriginalToBaidu(record,codec,inMemoryBytes){
   const label=record.name||record.id;
-  const fileName=(String(record.source_name||redDownloadLabel(record)).replace(/\.red$/i,'').replace(/[\\/:*?"<>|]/g,'_').slice(0,180).replace(/[\uD800-\uDBFF]$/,'')||'theme')+'.red';
+  const sourceFileName=String(record.source_name||redDownloadLabel(record));
   const knownSha=String(record.original_sha256||'').toLowerCase();
   const knownMd5=String(record.original_md5||'').toLowerCase();
+  let fileName=baiduSafeBackupFilename(sourceFileName,knownSha||knownMd5);
   const size=Number(record.original_size)||0, folder=baiduBackupFolder();
   const post=(step,payload,timeout,attempts=2)=>baiduBackupRequest(step,{
     method:'POST',headers:requestHeaders({'Content-Type':'application/json'}),body:JSON.stringify(payload)
@@ -1964,6 +1983,9 @@ async function backupOriginalToBaidu(record,codec,inMemoryBytes){
   }
   if(!bytes.length||size&&bytes.length!==size)throw new Error('原包大小和入库记录不符，请重新选择原文件');
   const {md5,sha256,blocks,sliceMd5}=await hashOriginal(codec,bytes,label);
+  // If the record did not already carry a digest, add it now so the safe name
+  // remains deterministic across retries and devices.
+  fileName=baiduSafeBackupFilename(sourceFileName,sha256||md5);
   if((knownSha&&knownSha!==sha256)||(knownMd5&&knownMd5!==md5))throw new Error('原包内容和入库时的校验值不符，请重新选择原文件');
   record.original_md5=md5;
   const chunkSize=4*1024*1024,parts=blocks.length;

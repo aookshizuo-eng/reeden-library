@@ -1772,6 +1772,28 @@ function baiduBackupFolder(request) {
   const raw = request.headers.get("X-Baidu-Folder");
   return (raw === null ? "Red-Garden-Backup" : headerText(raw).trim()).replace(/^\/+|\/+$/g, "").slice(0, 120) || "Red-Garden-Backup";
 }
+// 百度 xpan 的 path 参数对部分非 BMP 字符（尤其是 emoji、变体选择符和
+// ZWJ 序列）兼容性不稳定，会直接返回 31023 param error。页面显示名和
+// R2 原包名继续保留原文，这里只为百度生成单段、可重复的文件名。中文、
+// 日文和常见符号仍保留。内容摘要后缀避免两个 emoji 名称清洗后撞名。
+function baiduSafeFilename(raw, digest = "") {
+  let name = String(raw || "").normalize("NFC").trim();
+  let stem = name.replace(/\.red$/i, "");
+  let changed = false;
+  stem = Array.from(stem, char => {
+    const cp = char.codePointAt(0);
+    if (cp > 0xffff || (cp >= 0xfe00 && cp <= 0xfe0f) || cp === 0x200d || cp < 0x20 || /[\\/:*?"<>|]/.test(char)) {
+      changed = true;
+      return cp === 0x200d || (cp >= 0xfe00 && cp <= 0xfe0f) ? "" : "_";
+    }
+    return char;
+  }).join("").replace(/\s+$/g, "");
+  if (!stem) { stem = "theme"; changed = true; }
+  stem = stem.slice(0, 180).replace(/[. ]+$/g, "") || "theme";
+  const suffix = String(digest || "").toLowerCase().match(/[a-f0-9]{8}/)?.[0];
+  if (changed && suffix) stem = `${stem}-${suffix}`.slice(0, 180);
+  return `${stem}.red`;
+}
 // 第三方应用只能写 /apps/<应用名>/。应用名没配成变量时，用令牌列一次 /apps
 // 自动认领；结果缓存在 R2，后续请求不再重复列目录。
 async function baiduResolveAppName(env, accessToken, fetchImpl) {
@@ -2089,7 +2111,8 @@ function baiduValidPath(env, path) {
   const parts = path.split("/");
   return parts.length === 5 && parts[0] === "" && parts[1] === "apps" &&
     (!env.BAIDU_APP_NAME || parts[2] === String(env.BAIDU_APP_NAME).trim()) &&
-    parts.slice(2).every(part => part && !/^\.{1,2}$|[\\\x00-\x1f]/.test(part));
+    parts.slice(2).every(part => part && !/^\.{1,2}$|[\\\x00-\x1f]/.test(part) &&
+      !Array.from(part).some(char => char.codePointAt(0) > 0xffff));
 }
 async function baiduBlockKey(blocks) {
   return digestHex(new TextEncoder().encode(blocks.join("")));
@@ -2106,6 +2129,7 @@ function baiduValidateManifest(size, blocks, md5, sha256) {
 async function baiduPrecreateUpload(env, request, {name, size, md5, sha256, blocks, folder, sliceMd5, matchContent}, fetchImpl) {
   baiduValidateManifest(size, blocks, md5, sha256);
   if (!md5 || (sliceMd5 && !/^[a-f0-9]{32}$/.test(sliceMd5))) throw problem(400, "MD5 无效");
+  name = baiduSafeFilename(name, sha256 || md5);
   let accessToken = await baiduAccessToken(env, fetchImpl);
   const dir = await baiduRemoteDir(env, request, accessToken, fetchImpl, folder);
   if (!baiduValidPath(env, `${dir}/${name}`)) throw problem(400, "备份路径无效");
@@ -2339,8 +2363,9 @@ async function baiduRoutes(request, env, url, fetchImpl) {
     const denied = baiduWriteRoute(request, env, "百度备份查询"); if (denied) return denied;
     const config = baiduConfig(env); if (!config.configured) baiduNeedConfig();
     let payload; try { payload = await request.json(); } catch { throw problem(400, "查询请求不是有效 JSON"); }
-    const name = String(payload?.name || "").trim();
-    if (!name || /[\/\\]/.test(name)) return json({error: "文件名无效"}, 400, request, env);
+    const rawName = String(payload?.name || "").trim();
+    if (!rawName || /[\/\\]/.test(rawName)) return json({error: "文件名无效"}, 400, request, env);
+    const name = baiduSafeFilename(rawName, payload?.sha256 || payload?.md5);
     const accessToken = await baiduAccessToken(env, fetchImpl);
     const dir = await baiduRemoteDir(env, request, accessToken, fetchImpl, String(payload?.folder || ""));
     await baiduEnsureDir(dir, accessToken, fetchImpl);
@@ -2382,7 +2407,10 @@ async function baiduRoutes(request, env, url, fetchImpl) {
     const config = baiduConfig(env); if (!config.configured) baiduNeedConfig();
     const uploadid = headerText(request.headers.get("X-Baidu-Uploadid")).trim();
     const remotePath = headerText(request.headers.get("X-Baidu-Path")).trim();
-    const name = headerText(request.headers.get("X-Baidu-Filename")).trim() || remotePath.split("/").pop() || "part";
+    // The path came from begin and is already sanitized. Reuse its basename for
+    // the multipart filename as well, so an old client cannot reintroduce an
+    // emoji through the FormData filename field.
+    const name = remotePath.split("/").pop() || "part";
     const index = request.headers.get("X-Baidu-Partseq"), partseq = Number(index);
     const size = Number(request.headers.get("X-Baidu-Size"));
     const expectedMd5 = String(request.headers.get("X-Baidu-MD5") || "").toLowerCase();
