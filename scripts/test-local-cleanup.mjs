@@ -72,12 +72,33 @@ async function checkCalls(p,folders){const calls=await p.evaluate(()=>window.cle
 try{
   // Regression: 60 read-only handles used to prompt twice, then fail 58 times.
   const bulk=await page(),files=Array.from({length:60},(_,i)=>({path:`${i%3===0?'一/':i%3===1?'二/深/':''}作者 - 主题${i}.svg`,text:svg('作品'+i)}));
-  await seed(bulk,[...files,{path:'保留.svg',text:svg('unselected')},{path:'无关.txt',text:'untouched'}],files.map(x=>x.path));
+  await seed(bulk,[...files,{path:'保留.svg',text:svg('unselected')},{path:'保留同名.svg',text:svg('identical-copy')},{path:'无关.txt',text:'untouched'}],files.map(x=>x.path));
   await bulk.locator('#chooseUnifiedFiles').click();await bulk.waitForFunction(()=>document.querySelectorAll('#pendingList .pending-card').length===60);
   await removeSelected(bulk);assert.equal(await bulk.locator('#cleanupList input:checked').count(),60);assert.equal(await bulk.locator('#cleanupList input:disabled').count(),0);
   await bulk.locator('#cleanupConfirm').click();await bulk.waitForFunction(()=>document.querySelector('#reviewBatchStatus').textContent.includes('本地已删除 60'));
-  assert.deepEqual(await remaining(bulk),['保留.svg','无关.txt']);await checkCalls(bulk,1);
+  assert.deepEqual(await remaining(bulk),['保留.svg','保留同名.svg','无关.txt']);await checkCalls(bulk,1);
   console.log('PASS: 60 real OPFS files across nested folders deleted with one directory grant and zero per-file permission requests.');
+
+  const rememberedName=await bulk.evaluate(()=>window.cleanupRoot.name);
+  await bulk.reload();await bulk.waitForFunction(()=>document.querySelector('#apiBaseStatus').textContent.includes('已连接共享库'));
+  await bulk.evaluate(async name=>{
+    window.cleanupRoot=await (await navigator.storage.getDirectory()).getDirectoryHandle(name);
+    window.showOpenFilePicker=async()=>[await window.cleanupRoot.getFileHandle('保留.svg')];
+    window.showDirectoryPicker=async()=>{window.cleanupCalls.folders++;throw new Error('已授权文件夹不应再次打开选择器');};
+  },rememberedName);
+  await bulk.locator('#chooseUnifiedFiles').click();await bulk.waitForFunction(()=>document.querySelectorAll('#pendingList .pending-card').length===1);
+  await bulk.locator('#commitSelectedThemes').click();await bulk.waitForSelector('#cleanupDialog[open]');
+  assert.equal(await bulk.locator('#cleanupConfirm').innerText(),'删除所选（1）','saved write access should be reused after reload and a new upload');
+  await bulk.locator('#cleanupConfirm').click();await bulk.waitForFunction(()=>document.querySelector('#unifiedImportStatus').textContent.includes('已删除 1 个'));
+  assert.deepEqual(await remaining(bulk),['保留同名.svg','无关.txt']);await checkCalls(bulk,0);
+  console.log('PASS: a separate upload after reload uses the remembered folder without opening the directory picker.');
+
+  await bulk.locator('#unifiedInput').setInputFiles([{name:'保留同名.svg',mimeType:'image/svg+xml',buffer:Buffer.from(svg('identical-copy'))}]);
+  await bulk.waitForFunction(()=>document.querySelectorAll('#pendingList .pending-card').length===1);
+  await bulk.locator('#commitSelectedThemes').click();await bulk.waitForSelector('#cleanupDialog[open]');
+  assert.match(await bulk.locator('#cleanupConfirm').innerText(),/授权文件夹/,'a cached copy cannot be identified as an ordinary input without a source handle');
+  await bulk.locator('#cleanupCancel').click();
+  assert.deepEqual(await remaining(bulk),['保留同名.svg','无关.txt']);await checkCalls(bulk,0);
 
   const canceled=await page();await seed(canceled,[{path:'甲.svg',text:svg('a')},{path:'乙.svg',text:svg('b')}]);
   await canceled.locator('#chooseUnifiedFiles').click();await canceled.waitForFunction(()=>document.querySelectorAll('#pendingList .pending-card').length===2);await removeSelected(canceled);
@@ -133,14 +154,9 @@ try{
     assert.equal(await uploaded.evaluate(async()=>{
       const result=await (await fetch('/api/themes',{headers:{Authorization:'Bearer test-token'}})).json();return result.records.filter(row=>row.author==='颗🍊头').length;
     }),6,'local cleanup must leave all uploaded theme records intact');
-    await uploaded.evaluate(async()=>window.cleanupRoot=await window.cleanupOriginalRoot.getDirectoryHandle('另一个文件夹'));
-    await uploaded.getByRole('button',{name:'继续清理剩余文件（1）',exact:true}).click();
-    await uploaded.waitForSelector('#cleanupDialog[open]');
-    assert.equal(await uploaded.locator('#cleanupList input:checked').count(),1);
-    await uploaded.getByRole('button',{name:/授权文件夹并删除/}).click();
-    await uploaded.waitForFunction(()=>document.querySelector('#unifiedImportStatus').textContent.includes('已删除 1 个'));
-    assert.deepEqual(await remaining(uploaded),[]);await checkCalls(uploaded,3);
-    console.log('PASS: after uploading six RED themes, the authorize-and-delete button removes the five matches immediately; the unmatched sixth can be cleaned separately.');
+    assert.equal(await uploaded.locator('#cleanupVerified, #retryLocalCleanup').count(),0,'cleanup must not add a second action');
+    await checkCalls(uploaded,2);
+    console.log('PASS: after uploading six RED themes, the authorize-and-delete button removes the five matches immediately and leaves the unmatched sixth intact.');
   }finally{
     await uploaded.context().close();
     await Promise.all(inputs.map(file=>unlink(file).catch(error=>{if(error.code!=='ENOENT')throw error;})));
@@ -148,18 +164,24 @@ try{
   }
 
   const across=await page();
-  await seed(across,[{path:'一/甲.svg',text:svg('copy')},{path:'二/甲.svg',text:svg('copy')},{path:'二/乙.svg',text:svg('second')}],['一/甲.svg','二/乙.svg']);
+  await seed(across,[{path:'一/同名/甲.svg',text:svg('copy')},{path:'二/同名/甲.svg',text:svg('copy')},{path:'二/同名/乙.svg',text:svg('second')}],['一/同名/甲.svg','二/同名/乙.svg']);
   await across.evaluate(async()=>{
     window.cleanupOriginalRoot=window.cleanupRoot;
-    window.cleanupRoot=await window.cleanupRoot.getDirectoryHandle('二');
+    window.cleanupRoot=await (await window.cleanupRoot.getDirectoryHandle('二')).getDirectoryHandle('同名');
   });
   await across.locator('#chooseUnifiedFiles').click();await across.waitForFunction(()=>document.querySelectorAll('#pendingList .pending-card').length===2);
   await removeSelected(across);await across.locator('#cleanupConfirm').click();await across.waitForFunction(()=>document.querySelector('#cleanupNote').textContent.includes('仍有 1 个未匹配'));
   assert.deepEqual(await remaining(across),['乙.svg','甲.svg'].sort());
-  await across.evaluate(async()=>window.cleanupRoot=await window.cleanupOriginalRoot.getDirectoryHandle('一'));
+  await across.evaluate(async()=>window.cleanupRoot=await (await window.cleanupOriginalRoot.getDirectoryHandle('一')).getDirectoryHandle('同名'));
   await across.locator('#cleanupConfirm').click();await across.waitForFunction(()=>document.querySelector('#reviewBatchStatus').textContent.includes('本地已删除 2'));
   await across.evaluate(()=>window.cleanupRoot=window.cleanupOriginalRoot);
-  assert.deepEqual(await remaining(across),['二/甲.svg']);await checkCalls(across,2);
+  assert.deepEqual(await remaining(across),['二/同名/甲.svg']);await checkCalls(across,2);
+  assert.equal(await across.evaluate(()=>new Promise((resolve,reject)=>{
+    const r=indexedDB.open('reeden-transfers-v1');r.onsuccess=()=>{
+      const q=r.result.transaction('dirs').objectStore('dirs').get('cleanup-directories');
+      q.onsuccess=()=>resolve(q.result.filter(handle=>handle.name==='同名').length);q.onerror=()=>reject(q.error);
+    };r.onerror=()=>reject(r.error);
+  })),2,'different folders with the same name must both be remembered');
   console.log('PASS: a second folder can complete cleanup; an identical copy at a different path is never substituted for a known original.');
 
   const folder=await page();await seed(folder,[{path:'甲.svg',text:svg('folder-a')},{path:'深/乙.svg',text:svg('folder-b')}]);await folder.locator('#chooseUnifiedFolder').click();await folder.waitForFunction(()=>document.querySelectorAll('#pendingList .pending-card').length===2);
