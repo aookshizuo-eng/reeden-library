@@ -10,6 +10,7 @@ import {handle} from '../pages/worker-api.js';
 import {MemoryR2} from './test-memory-r2.mjs';
 
 const {chromium}=createRequire(process.env.PLAYWRIGHT_PACKAGE||import.meta.url)('playwright');
+const codec=createRequire(import.meta.url)('../site/free_codec.js');
 const root=fileURLToPath(new URL('..',import.meta.url)),bucket=new MemoryR2();
 let origin;
 const server=createServer(async(req,res)=>{
@@ -47,7 +48,7 @@ async function seed(p,files,selected=files.map(x=>x.path)){
   await p.evaluate(async({files,selected})=>{
     const root=await(await navigator.storage.getDirectory()).getDirectoryHandle('batch-cleanup-'+crypto.randomUUID(),{create:true});
     const handles=new Map();
-    for(const item of files){const parts=item.path.split('/'),name=parts.pop();let parent=root;for(const part of parts)parent=await parent.getDirectoryHandle(part,{create:true});const handle=await parent.getFileHandle(name,{create:true}),writer=await handle.createWritable();await writer.write(item.text);await writer.close();handles.set(item.path,handle);}
+    for(const item of files){const parts=item.path.split('/'),name=parts.pop();let parent=root;for(const part of parts)parent=await parent.getDirectoryHandle(part,{create:true});const handle=await parent.getFileHandle(name,{create:true}),writer=await handle.createWritable();await writer.write(typeof item.text==='string'?item.text:Uint8Array.from(item.text));await writer.close();handles.set(item.path,handle);}
     window.cleanupRoot=root;window.cleanupPaths=[...handles.keys()];window.cleanupPickResult='allow';
     window.showOpenFilePicker=async()=>selected.map(name=>{
       const handle=handles.get(name);
@@ -91,6 +92,56 @@ try{
   if(process.env.CLEANUP_SCREENSHOTS){await mkdir(process.env.CLEANUP_SCREENSHOTS,{recursive:true});await safe.screenshot({path:path.join(process.env.CLEANUP_SCREENSHOTS,'cleanup-desktop.png')});await safe.setViewportSize({width:390,height:844});await safe.screenshot({path:path.join(process.env.CLEANUP_SCREENSHOTS,'cleanup-mobile.png')});assert.ok(await safe.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));}
   await safe.locator('#cleanupConfirm').click();await safe.waitForFunction(()=>document.querySelector('#reviewBatchStatus').textContent.includes('本地已删除 1'));assert.deepEqual(await remaining(safe),['一/重复.svg','二/重复.svg','改变.svg']);await checkCalls(safe,1);
   console.log('PASS: ambiguous duplicates and same-size changed files stay intact; matched files can be deleted independently.');
+
+  const uploaded=await page(),themeFiles=[];
+  for(const name of ['木の草本木','木の淡淡的','木の等风']){
+    const bytes=await codec.writeZipEntries([{name:'theme.json',bytes:Buffer.from(JSON.stringify({name,author:'颗🍊头'}))}],{store:true});
+    themeFiles.push({path:`${name}.red`,text:[...bytes]});
+  }
+  // The selected middle original is in a different folder. Choose only the
+  // folder with the other two and leave all three selected in the dialog.
+  await seed(uploaded,themeFiles.map((item,i)=>({...item,path:(i===1?'另一个文件夹/':'已授权文件夹/')+item.path})));
+  await uploaded.evaluate(async()=>{
+    window.cleanupOriginalRoot=window.cleanupRoot;
+    window.cleanupRoot=await window.cleanupRoot.getDirectoryHandle('已授权文件夹');
+    localStorage.setItem('reeden-backup-123-enabled','off');
+  });
+  await uploaded.locator('#unifiedInput').setInputFiles(themeFiles.map(item=>({name:item.path,mimeType:'application/octet-stream',buffer:Buffer.from(item.text)})));
+  await uploaded.waitForFunction(()=>document.querySelectorAll('#reviewList .review-card').length===3&&document.querySelector('#pauseTransfer').hidden);
+  await uploaded.locator('#commitSelectedThemes').click();await uploaded.waitForSelector('#cleanupDialog[open]');
+  assert.match(await uploaded.locator('#cleanupDialogDescription').innerText(),/3 个文件已上传成功/);
+  await uploaded.locator('#cleanupConfirm').click();
+  await uploaded.waitForFunction(()=>document.querySelector('#cleanupNote').textContent.includes('仍有 1 个未匹配'));
+  assert.equal(await uploaded.locator('#cleanupList input:checked').count(),3);
+  assert.deepEqual(await remaining(uploaded),[themeFiles[0].path,themeFiles[2].path].sort(),'matching must not implicitly delete a subset');
+  await uploaded.getByRole('button',{name:'删除已核对（2）',exact:true}).click({timeout:3000});
+  await uploaded.waitForFunction(()=>document.querySelector('#unifiedImportStatus').textContent.includes('已删除 2 个'));
+  assert.match(await uploaded.locator('#unifiedImportStatus').innerText(),/保留 1 个/);
+  assert.deepEqual(await remaining(uploaded),[]);
+  assert.deepEqual(await uploaded.evaluate(async name=>{
+    const handle=await (await window.cleanupOriginalRoot.getDirectoryHandle('另一个文件夹')).getFileHandle(name);
+    return [...new Uint8Array(await (await handle.getFile()).arrayBuffer())];
+  },themeFiles[1].path),themeFiles[1].text,'the unmatched file must remain byte-for-byte intact');
+  assert.equal(await uploaded.evaluate(async()=>{
+    const result=await (await fetch('/api/themes',{headers:{Authorization:'Bearer test-token'}})).json();return result.records.filter(row=>row.author==='颗🍊头').length;
+  }),3,'local cleanup must leave all uploaded theme records intact');
+  await checkCalls(uploaded,1);
+  console.log('PASS: after uploading three RED themes, the two verified files can be deleted in one click while the unmatched original and all R2 records remain.');
+
+  const across=await page();
+  await seed(across,[{path:'一/甲.svg',text:svg('copy')},{path:'二/甲.svg',text:svg('copy')},{path:'二/乙.svg',text:svg('second')}],['一/甲.svg','二/乙.svg']);
+  await across.evaluate(async()=>{
+    window.cleanupOriginalRoot=window.cleanupRoot;
+    window.cleanupRoot=await window.cleanupRoot.getDirectoryHandle('二');
+  });
+  await across.locator('#chooseUnifiedFiles').click();await across.waitForFunction(()=>document.querySelectorAll('#pendingList .pending-card').length===2);
+  await removeSelected(across);await across.locator('#cleanupConfirm').click();await across.waitForFunction(()=>document.querySelector('#cleanupNote').textContent.includes('仍有 1 个未匹配'));
+  assert.deepEqual(await remaining(across),['乙.svg','甲.svg'].sort());
+  await across.evaluate(async()=>window.cleanupRoot=await window.cleanupOriginalRoot.getDirectoryHandle('一'));
+  await across.locator('#cleanupConfirm').click();await across.waitForFunction(()=>document.querySelector('#reviewBatchStatus').textContent.includes('本地已删除 2'));
+  await across.evaluate(()=>window.cleanupRoot=window.cleanupOriginalRoot);
+  assert.deepEqual(await remaining(across),['二/甲.svg']);await checkCalls(across,2);
+  console.log('PASS: a second folder can complete cleanup; an identical copy at a different path is never substituted for a known original.');
 
   const folder=await page();await seed(folder,[{path:'甲.svg',text:svg('folder-a')},{path:'深/乙.svg',text:svg('folder-b')}]);await folder.locator('#chooseUnifiedFolder').click();await folder.waitForFunction(()=>document.querySelectorAll('#pendingList .pending-card').length===2);
   assert.equal(await folder.evaluate(()=>new Promise((resolve,reject)=>{const r=indexedDB.open('reeden-transfers-v1');r.onsuccess=()=>{const q=r.result.transaction('files').objectStore('files').getAll();q.onsuccess=()=>resolve(q.result.length===2&&q.result.every(row=>row.directory?.kind==='directory'&&row.parent?.kind==='directory'));q.onerror=()=>reject(q.error);};})),true,'recovery checkpoints retain the granted root');

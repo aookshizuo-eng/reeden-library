@@ -5537,7 +5537,7 @@ async function removeImportItems(ids=[...selections.review]) {
     const {targets}=cleanupTargets(files.filter(file=>!file.archivePath));if(!targets.length){toast('没有可单独清理的本地原件；ZIP 原包保留');return;}
     const {selected:chosen,bridge}=await openCleanupDialog(targets,'核对后选择要删除的本地原文件。',{note:'这些待导入文件没有上传；疑似重复也可能是不同版本。删除本地原件后可能无法恢复，请核对后勾选。'});
     if(!chosen.length)operationMessage($('#reviewBatchStatus'),'已移出列表，本地原文件保留。');
-    if(chosen.length){const result=await performLocalCleanup(chosen,bridge);operationMessage($('#reviewBatchStatus'),`已移除待导入项；本地已删除 ${result.deleted} 个${result.failures.length?'；'+result.failures.map(x=>x.name+'：'+x.reason).join('；'):''}`,!!result.failures.length);}
+    if(chosen.length){const result=await performLocalCleanup(chosen,bridge);operationMessage($('#reviewBatchStatus'),`已移除待导入项；${localCleanupSummary(result,targets.length-chosen.length)}`,!!result.failures.length);}
   }
 }
 function renderReview() {
@@ -8150,20 +8150,20 @@ async function directoryWriteGranted(directory) {
   try { return typeof directory.queryPermission !== 'function' || await directory.queryPermission({mode:'readwrite'}) === 'granted'; }
   catch { return false; }
 }
-async function matchCleanupTargets(folder,targets,candidates) {
+async function matchCleanupTargets(folder,candidates) {
   const pending=candidates.filter(target=>!target.deletable);
   if(!folder||!pending.length)return 0;
   const entries=await collectDirectoryFiles(folder,'',new Set(pending.map(target=>target.name)));
   let matched=0;
   for(const target of pending) {
-    let candidatesForName=entries.filter(entry=>entry.file.name===target.name&&entry.file.size===target.size);
-    if(target.handle?.isSameEntry){
-      const exact=[];
-      for(const entry of candidatesForName)if(await target.handle.isSameEntry(entry.handle))exact.push(entry);
-      if(exact.length)candidatesForName=exact;
-    }
+    const candidatesForName=entries.filter(entry=>entry.file.name===target.name&&entry.file.size===target.size);
     const matches=[];
-    for(const entry of candidatesForName)if(await sameLocalFile(entry.file,target.file))matches.push(entry);
+    try {
+      for(const entry of candidatesForName){
+        if(target.handle?.isSameEntry&&!await target.handle.isSameEntry(entry.handle))continue;
+        if(await sameLocalFile(entry.file,target.file))matches.push(entry);
+      }
+    }catch{continue;} // One unreadable or stale file must not stop the rest of the batch.
     if(matches.length!==1)continue;
     const entry=matches[0];
     Object.assign(target,{parent:entry.parent,handle:entry.handle,directory:folder,deletable:true});
@@ -8179,11 +8179,6 @@ async function openCleanupDialog(targets, summary, options={}) {
   // 先用上次保存且仍有效的目录句柄匹配，避免每次删除都重新弹文件夹授权。
   // 这里只 query 权限；真正 request 必须留在用户点击确认的同步入口里。
   const savedDirectories=await savedCleanupDirectories();
-  for(const directory of savedDirectories){
-    if(!targets.some(target=>!target.deletable))break;
-    if(!await directoryWriteGranted(directory))continue;
-    await matchCleanupTargets(directory,targets,targets);
-  }
   // Query only, once per root. Permission requests belong to the picker button's
   // direct click, never to a loop or a restored background transfer.
   const permissions=new Map();
@@ -8193,6 +8188,11 @@ async function openCleanupDialog(targets, summary, options={}) {
   }
   await Promise.all([...permissions].map(async([directory,pending])=>permissions.set(directory,await pending)));
   for(const target of targets)target.deletable=Boolean(bridge||target.parent&&permissions.get(target.directory||target.parent));
+  for(const directory of savedDirectories){
+    if(!targets.some(target=>!target.deletable))break;
+    if(!await directoryWriteGranted(directory))continue;
+    try{await matchCleanupTargets(directory,targets);}catch{/* A stale saved folder must not prevent opening the dialog. */}
+  }
   return new Promise(resolve=>{
     if(!dialog?.showModal){resolve({selected:[],bridge:null});return;}
     let closed=false,busy=false;
@@ -8202,19 +8202,24 @@ async function openCleanupDialog(targets, summary, options={}) {
     $('#cleanupNote').textContent=options.note||'仅删除本机原件，云端已入库副本保留。';
     const render=()=>{
       const available=targets.filter(t=>t.deletable||canChoose);
-      $('#cleanupList').innerHTML=targets.map((t,i)=>`<li class="${t.deletable||canChoose?'':'is-locked'}"><label class="check-label"><input type="checkbox" data-cleanup-index="${i}" ${selected.has(t)?'checked':''} ${busy||!t.deletable&&!canChoose?'disabled':''}><span><strong>${escapeHtml(t.name)}</strong><small>${escapeHtml(formatBytes(t.size)+(t.deletable?'':' · 需要文件夹授权'))}</small></span></label></li>`).join('');
+      $('#cleanupList').innerHTML=targets.map((t,i)=>`<li class="${t.deletable||canChoose?'':'is-locked'}"><label class="check-label"><input type="checkbox" data-cleanup-index="${i}" ${selected.has(t)?'checked':''} ${busy||!t.deletable&&!canChoose?'disabled':''}><span><strong>${escapeHtml(t.name)}</strong><small>${escapeHtml(formatBytes(t.size)+(t.deletable?'':canChoose?' · 待匹配所在文件夹':' · 需手动清理'))}</small></span></label></li>`).join('');
       $('#cleanupDialogDescription').textContent=summary;
-      const boxes=$$('#cleanupList input'),confirm=$('#cleanupConfirm'),all=$('#cleanupSelectAll');
+      const boxes=$$('#cleanupList input'),confirm=$('#cleanupConfirm'),verified=$('#cleanupVerified'),all=$('#cleanupSelectAll');
+      const ready=()=>targets.filter(t=>selected.has(t)&&t.deletable);
       const count=()=>{
         const picked=targets.filter(t=>selected.has(t)),need=picked.filter(t=>!t.deletable).length;
-        $('#cleanupSummary').textContent=`已选 ${picked.length} / ${targets.length}${need?` · ${need} 个待授权`:''}`;
+        $('#cleanupSummary').textContent=`已选 ${picked.length} / ${targets.length}${need?` · ${need} 个待匹配`:''}`;
         all.checked=!!available.length&&picked.length===available.length;all.disabled=busy||!available.length;
         all.indeterminate=picked.length>0&&picked.length<available.length;$('#cleanupSelectAllLabel').textContent='全选';
         confirm.disabled=busy||!!available.length&&!picked.length;
         confirm.textContent=busy?'正在核对文件…':need?`授权文件夹并删除（${picked.length}）`:picked.length?`删除所选（${picked.length}）`:'关闭（需手动删除）';
+        const readyCount=picked.length-need;
+        verified.hidden=!(need&&readyCount);verified.disabled=busy;
+        verified.textContent=`删除已核对（${readyCount}）`;
       };
       boxes.forEach((box,i)=>box.onchange=()=>{if(box.checked)selected.add(targets[i]);else selected.delete(targets[i]);count();});
       all.onchange=()=>{available.forEach(t=>{if(all.checked)selected.add(t);else selected.delete(t);});render();};
+      verified.onclick=()=>{if(!closed&&!busy)finish({selected:ready(),bridge});};
       confirm.onclick=async()=>{
         if(busy)return;
         if(targets.some(t=>selected.has(t)&&!t.deletable)) {if(!await grantFolder())return;}
@@ -8241,16 +8246,17 @@ async function openCleanupDialog(targets, summary, options={}) {
         if(folder){
           if(!await directoryWriteGranted(folder))throw new Error('未获得文件夹的写入权限，请重新选择并允许修改。');
           await rememberCleanupDirectory(folder);
-          matched+=await matchCleanupTargets(folder,targets,pendingTargets());
+          matched+=await matchCleanupTargets(folder,pendingTargets());
         }
         // 再复用以前保存且已有权限的目录（只 query，不逐个弹 requestPermission）。
         for(const directory of savedDirectories){
           if(!pendingTargets().length)break;
           if(!await directoryWriteGranted(directory))continue;
-          matched+=await matchCleanupTargets(directory,targets,pendingTargets());
+          try{matched+=await matchCleanupTargets(directory,pendingTargets());}catch{/* Keep using the other granted folders. */}
         }
         const remaining=pendingTargets().length;
-        if(!closed)$('#cleanupNote').textContent=remaining?`本次匹配 ${matched} 个，仍有 ${remaining} 个未匹配。可再点「授权文件夹并删除」选它们所在的文件夹，或取消勾选；内容已改动的文件会保留。`:`已核对 ${matched} 个文件。${options.note||'删除前会再次核对内容。'}`;
+        const canDeleteSome=targets.some(t=>selected.has(t)&&t.deletable);
+        if(!closed)$('#cleanupNote').textContent=remaining?`本次匹配 ${matched} 个，仍有 ${remaining} 个未匹配。${canDeleteSome?'可先点「删除已核对」，其余文件会保留。':''}也可继续选择剩余文件所在的文件夹。`:`已核对 ${matched} 个文件。${options.note||'删除前会再次核对内容。'}`;
         return !closed&&!remaining;
       }catch(error){if(!closed&&error.name!=='AbortError')$('#cleanupNote').textContent='授权失败：'+error.message;return false;}
       finally{busy=false;if(!closed)render();}
@@ -8294,6 +8300,12 @@ async function performLocalCleanup(selected, bridge) {
   }
   return { deleted, failures };
 }
+function localCleanupSummary(result,retained) {
+  const parts=[`本地已删除 ${result.deleted} 个`];
+  if(retained)parts.push(`保留 ${retained} 个未清理文件`);
+  for(const item of result.failures)parts.push(`${item.name}：${item.reason}`);
+  return parts.join('；')+'。';
+}
 // Called after a batch has actually landed in R2. Never blocks the import:
 // the caller keeps its operation lock release path, and a dismissed dialog just
 // leaves the files on disk.
@@ -8307,9 +8319,9 @@ async function offerLocalCleanup(files, summary) {
   const { selected, bridge } = await openCleanupDialog(targets, summary);
   if (!selected.length) return;
   const result = await performLocalCleanup(selected, bridge);
-  operationMessage($("#unifiedImportStatus"),`本地清理：已删除 ${result.deleted} 个；${result.failures.map(item=>item.name+"："+item.reason).join("；")||"全部完成"}`,result.failures.length>0);
-  if (result.failures.length) toast(`已删除 ${result.deleted} 个本地文件，${result.failures.length} 个失败：${result.failures[0].name}（${result.failures[0].reason}）`);
-  else toast(`已删除 ${result.deleted} 个本地文件`);
+  const retained=targets.length-selected.length;
+  operationMessage($("#unifiedImportStatus"),localCleanupSummary(result,retained),result.failures.length>0);
+  toast(result.failures.length?`已删除 ${result.deleted} 个本地文件，${result.failures.length} 个未能确认删除。`:`已删除 ${result.deleted} 个本地文件${retained?`，保留 ${retained} 个`:''}。`);
 }
 async function expandImportArchives(files) {
   const result = [], errors = [];
