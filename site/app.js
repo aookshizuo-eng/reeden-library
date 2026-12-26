@@ -5537,7 +5537,12 @@ async function removeImportItems(ids=[...selections.review]) {
     const {targets}=cleanupTargets(files.filter(file=>!file.archivePath));if(!targets.length){toast('没有可单独清理的本地原件；ZIP 原包保留');return;}
     const {selected:chosen,bridge}=await openCleanupDialog(targets,'核对后选择要删除的本地原文件。',{note:'这些待导入文件没有上传；疑似重复也可能是不同版本。删除本地原件后可能无法恢复，请核对后勾选。'});
     if(!chosen.length)operationMessage($('#reviewBatchStatus'),'已移出列表，本地原文件保留。');
-    if(chosen.length){const result=await performLocalCleanup(chosen,bridge);operationMessage($('#reviewBatchStatus'),`已移除待导入项；${localCleanupSummary(result,targets.length-chosen.length)}`,!!result.failures.length);}
+    if(chosen.length){
+      const status=$('#reviewBatchStatus');
+      operationMessage(status,`已移除待导入项，正在核对并清理 ${chosen.length} 个本地文件…`);
+      const result=await performLocalCleanup(chosen,bridge);
+      operationMessage(status,`已移除待导入项；${localCleanupSummary(result,targets.length-chosen.length)}`,!!result.failures.length);
+    }
   }
 }
 function renderReview() {
@@ -8256,7 +8261,7 @@ async function openCleanupDialog(targets, summary, options={}) {
         }
         const remaining=pendingTargets().length;
         const canDeleteSome=targets.some(t=>selected.has(t)&&t.deletable);
-        if(!closed)$('#cleanupNote').textContent=remaining?`本次匹配 ${matched} 个，仍有 ${remaining} 个未匹配。${canDeleteSome?'可先点「删除已核对」，其余文件会保留。':''}也可继续选择剩余文件所在的文件夹。`:`已核对 ${matched} 个文件。${options.note||'删除前会再次核对内容。'}`;
+        if(!closed)$('#cleanupNote').textContent=remaining?`尚未删除任何文件。本次匹配 ${matched} 个，仍有 ${remaining} 个未匹配。${canDeleteSome?'可点「删除已核对」，其余文件会保留。':''}也可继续选择剩余文件所在的文件夹。`:`已核对 ${matched} 个文件。${options.note||'删除前会再次核对内容。'}`;
         return !closed&&!remaining;
       }catch(error){if(!closed&&error.name!=='AbortError')$('#cleanupNote').textContent='授权失败：'+error.message;return false;}
       finally{busy=false;if(!closed)render();}
@@ -8318,9 +8323,11 @@ async function offerLocalCleanup(files, summary) {
   if (!targets.some(target => target.deletable)) refreshCleanupHint();
   const { selected, bridge } = await openCleanupDialog(targets, summary);
   if (!selected.length) return;
+  const status=$("#unifiedImportStatus");
+  operationMessage(status,`正在核对并清理 ${selected.length} 个本地文件…`);
   const result = await performLocalCleanup(selected, bridge);
   const retained=targets.length-selected.length;
-  operationMessage($("#unifiedImportStatus"),localCleanupSummary(result,retained),result.failures.length>0);
+  operationMessage(status,localCleanupSummary(result,retained),result.failures.length>0);
   toast(result.failures.length?`已删除 ${result.deleted} 个本地文件，${result.failures.length} 个未能确认删除。`:`已删除 ${result.deleted} 个本地文件${retained?`，保留 ${retained} 个`:''}。`);
 }
 async function expandImportArchives(files) {

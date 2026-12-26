@@ -112,9 +112,11 @@ try{
   assert.match(await uploaded.locator('#cleanupDialogDescription').innerText(),/3 个文件已上传成功/);
   await uploaded.locator('#cleanupConfirm').click();
   await uploaded.waitForFunction(()=>document.querySelector('#cleanupNote').textContent.includes('仍有 1 个未匹配'));
+  assert.match(await uploaded.locator('#cleanupNote').innerText(),/尚未删除任何文件/);
   assert.equal(await uploaded.locator('#cleanupList input:checked').count(),3);
   assert.deepEqual(await remaining(uploaded),[themeFiles[0].path,themeFiles[2].path].sort(),'matching must not implicitly delete a subset');
   await uploaded.getByRole('button',{name:'删除已核对（2）',exact:true}).click({timeout:3000});
+  await uploaded.waitForSelector('#cleanupDialog[open]',{state:'detached'});
   await uploaded.waitForFunction(()=>document.querySelector('#unifiedImportStatus').textContent.includes('已删除 2 个'));
   assert.match(await uploaded.locator('#unifiedImportStatus').innerText(),/保留 1 个/);
   assert.deepEqual(await remaining(uploaded),[]);
