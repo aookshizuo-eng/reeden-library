@@ -100,6 +100,45 @@ try{
   await bulk.locator('#cleanupCancel').click();
   assert.deepEqual(await remaining(bulk),['保留同名.svg','无关.txt']);await checkCalls(bulk,0);
 
+  const locked=await page();
+  const lockedRed=await codec.writeZipEntries([{name:'theme.json',bytes:Buffer.from(JSON.stringify({name:'被占用测试主题',author:'本机测试'}))}],{store:true});
+  await seed(locked,[{path:'主题目录/被占用.red',text:[...lockedRed]},{path:'不可读取/无关.svg',text:svg('unrelated')}],['主题目录/被占用.red']);
+  await locked.evaluate(async()=>{
+    window.showOpenFilePicker=async()=>[await (await window.cleanupRoot.getDirectoryHandle('主题目录')).getFileHandle('被占用.red')];
+    const values=FileSystemDirectoryHandle.prototype.values;
+    FileSystemDirectoryHandle.prototype.values=function(){
+      if(this.name==='不可读取')throw new DOMException('Cannot enumerate this child directory','NotAllowedError');
+      return values.call(this);
+    };
+    const remove=FileSystemDirectoryHandle.prototype.removeEntry;
+    window.cleanupLocked=true;
+    FileSystemDirectoryHandle.prototype.removeEntry=function(name,...rest){
+      if(window.cleanupLocked&&name==='被占用.red')return Promise.reject(new DOMException('The file is locked','NoModificationAllowedError'));
+      if(window.cleanupPretendDeleted&&name==='被占用.red')return Promise.resolve();
+      return remove.call(this,name,...rest);
+    };
+  });
+  await locked.locator('#chooseUnifiedFiles').click();await locked.waitForFunction(()=>document.querySelectorAll('#reviewList .review-card').length===1&&document.querySelector('#pauseTransfer').hidden);
+  await locked.locator('#commitSelectedThemes').click();await locked.waitForSelector('#cleanupDialog[open]');
+  await locked.locator('#cleanupConfirm').click();
+  await locked.waitForFunction(()=>/已删除 0 个.*被占用\.red.*占用/.test(document.querySelector('#cleanupNote').textContent),null,{timeout:3500});
+  assert.equal(await locked.locator('#cleanupDialog[open]').count(),1,'failed deletes must keep the result visible');
+  assert.equal(await locked.evaluate(async()=>Boolean(await (await window.cleanupRoot.getDirectoryHandle('主题目录')).getFileHandle('被占用.red'))),true);
+  await locked.evaluate(()=>{window.cleanupLocked=false;window.cleanupPretendDeleted=true;});
+  await locked.locator('#cleanupConfirm').click();
+  await locked.waitForFunction(()=>/已删除 0 个.*删除后该文件名仍存在/.test(document.querySelector('#cleanupNote').textContent));
+  assert.equal(await locked.locator('#cleanupDialog[open]').count(),1,'a no-op OS delete must not be reported as success');
+  await locked.evaluate(()=>window.cleanupPretendDeleted=false);
+  await locked.locator('#cleanupConfirm').click();
+  await locked.waitForSelector('#cleanupDialog[open]',{state:'detached'});
+  await locked.waitForFunction(()=>document.querySelector('#unifiedImportStatus').textContent.includes('已删除 1 个'));
+  assert.equal(await locked.evaluate(async()=>{
+    const folder=await window.cleanupRoot.getDirectoryHandle('主题目录');
+    try{await folder.getFileHandle('被占用.red');return false;}catch(error){return error.name==='NotFoundError';}
+  }),true);
+  await checkCalls(locked,1);
+  console.log('PASS: known originals are found without scanning unrelated directories, and a failed OS delete stays visible and can be retried without another picker.');
+
   const canceled=await page();await seed(canceled,[{path:'甲.svg',text:svg('a')},{path:'乙.svg',text:svg('b')}]);
   await canceled.locator('#chooseUnifiedFiles').click();await canceled.waitForFunction(()=>document.querySelectorAll('#pendingList .pending-card').length===2);await removeSelected(canceled);
   await canceled.evaluate(()=>window.cleanupPickResult='cancel');await canceled.locator('#cleanupConfirm').click();await canceled.waitForFunction(()=>!document.querySelector('#cleanupConfirm').disabled);assert.equal((await remaining(canceled)).length,2);assert.equal(await canceled.locator('#cleanupDialog').isVisible(),true);

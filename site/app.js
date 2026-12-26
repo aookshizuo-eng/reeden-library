@@ -6548,6 +6548,7 @@ async function analyzeFiles(files) {
         const raw = new Uint8Array(await file.arrayBuffer());
         signal.throwIfAborted();
         const originalSha=await codec.sha256Hex(raw);
+        localCleanupHashes.set(file,originalSha);
         const existing=state.themes.find(record=>record.original_sha256===originalSha||record.sha256===originalSha);
         if(existing)return {staging_id:'browser-'+uid(),file,original_sha256:originalSha,info:{...existing,name:themeIdentity(existing).title,source_name:file.name,bytes:file.size},duplicates:[existing],preview_urls:{light:existing.preview_light_url,dark:existing.preview_dark_url}};
         let entries = [];
@@ -7858,6 +7859,7 @@ async function clearFinishedJobs() {
    grants one. Everything else gets an honest list instead of a button that
    cannot possibly work. */
 const pickedFileSources = new WeakMap();
+const localCleanupHashes = new WeakMap();
 
 // Durable on-device checkpoints contain the original File, not just progress text.
 const localFileIds = new WeakMap();
@@ -8147,8 +8149,9 @@ function cleanupTargets(files) {
 }
 async function sameLocalFile(current,original) {
   if(current.size!==original.size) return false;
-  const digest=async file=>new Uint8Array(await crypto.subtle.digest('SHA-256',await file.arrayBuffer()));
-  const [a,b]=await Promise.all([digest(current),digest(original)]);return a.every((value,index)=>value===b[index]);
+  const digest=async file=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',await file.arrayBuffer())),byte=>byte.toString(16).padStart(2,'0')).join('');
+  const [a,b]=await Promise.all([digest(current),localCleanupHashes.get(original)||digest(original)]);
+  return a===b;
 }
 async function directoryWriteGranted(directory) {
   if (!directory) return false;
@@ -8158,9 +8161,33 @@ async function directoryWriteGranted(directory) {
 async function matchCleanupTargets(folder,candidates) {
   const pending=candidates.filter(target=>!target.deletable);
   if(!folder||!pending.length)return 0;
-  const entries=await collectDirectoryFiles(folder,'',new Set(pending.map(target=>target.name)));
   let matched=0;
-  for(const target of pending) {
+  const attach=(target,parent,handle)=>{
+    Object.assign(target,{parent,handle,directory:folder,entryName:handle.name,deletable:true});
+    const source=pickedFileSources.get(target.file)?.entry;
+    if(source)Object.assign(source,{parent,handle,directory:folder});
+    matched++;
+  };
+  const fallback=[];
+  for(const target of pending){
+    if(!target.handle||typeof folder.resolve!=='function'){fallback.push(target);continue;}
+    // Locate the specific entry chosen by the user without opening unrelated
+    // subfolders. The current bytes are still checked immediately before removeEntry.
+    let path;
+    try{path=await folder.resolve(target.handle);}catch{fallback.push(target);continue;}
+    if(!path?.length)continue;
+    try{
+      let parent=folder;
+      for(const segment of path.slice(0,-1))parent=await parent.getDirectoryHandle(segment);
+      const handle=await parent.getFileHandle(path[path.length-1]);
+      attach(target,parent,handle);
+    }catch{/* An entry may have moved after the upload. Do not use a different file. */}
+  }
+  if(!fallback.length)return matched;
+  let entries;
+  try{entries=await collectDirectoryFiles(folder,'',new Set(fallback.map(target=>target.name)));}
+  catch(error){if(matched)return matched;throw new Error(`无法核对所选文件夹中的原件（${error.message}）`);}
+  for(const target of fallback) {
     const candidatesForName=entries.filter(entry=>entry.file.name===target.name&&entry.file.size===target.size);
     const matches=[];
     try {
@@ -8170,11 +8197,7 @@ async function matchCleanupTargets(folder,candidates) {
       }
     }catch{continue;} // One unreadable or stale file must not stop the rest of the batch.
     if(matches.length!==1)continue;
-    const entry=matches[0];
-    Object.assign(target,{parent:entry.parent,handle:entry.handle,directory:folder,deletable:true});
-    const source=pickedFileSources.get(target.file)?.entry;
-    if(source)Object.assign(source,{parent:entry.parent,handle:entry.handle,directory:folder});
-    matched++;
+    attach(target,matches[0].parent,matches[0].handle);
   }
   return matched;
 }
@@ -8203,7 +8226,7 @@ async function openCleanupDialog(targets, summary, options={}) {
   }
   return new Promise(resolve=>{
     if(!dialog?.showModal){resolve({selected:[],bridge:null});return;}
-    let closed=false,busy=false;
+    let closed=false,busy=false,deleting=false;
     const selected=new Set(options.checked===false?[]:targets.filter(t=>t.deletable||canChoose));
     const finish=value=>{if(closed)return;closed=true;dialog.close();resolve(value);};
     dialog.onclose=()=>finish({selected:[],bridge:null});
@@ -8211,12 +8234,25 @@ async function openCleanupDialog(targets, summary, options={}) {
     const checkedTargets=()=>targets.filter(t=>selected.has(t));
     const ready=()=>checkedTargets().filter(t=>t.deletable);
     const needsFolder=()=>checkedTargets().some(t=>!t.deletable)&&(!options.deleteMatchedOnGrant||!ready().length);
-    const submit=()=>finish({selected:ready(),bridge});
+    const submit=async()=>{
+      const files=ready();
+      if(!files.length||!options.performDelete){finish({selected:files,bridge});return;}
+      busy=true;deleting=true;
+      $('#cleanupNote').textContent=`正在核对并删除 ${files.length} 个本地文件…`;
+      render();
+      try{
+        const result=await performLocalCleanup(files,bridge);
+        if(result.deleted||!result.failures.length){finish({selected:files,result});return;}
+        $('#cleanupNote').textContent=localCleanupSummary(result,targets.length-files.length);
+      }catch(error){$('#cleanupNote').textContent=`未能确认删除结果：${error.message||'删除失败'}`;}
+      finally{busy=false;deleting=false;if(!closed)render();}
+    };
     const render=()=>{
       const available=targets.filter(t=>t.deletable||canChoose);
       $('#cleanupList').innerHTML=targets.map((t,i)=>`<li class="${t.deletable||canChoose?'':'is-locked'}"><label class="check-label"><input type="checkbox" data-cleanup-index="${i}" ${selected.has(t)?'checked':''} ${busy||!t.deletable&&!canChoose?'disabled':''}><span><strong>${escapeHtml(t.name)}</strong><small>${escapeHtml(formatBytes(t.size)+(t.deletable?'':canChoose?' · 待匹配所在文件夹':' · 需手动清理'))}</small></span></label></li>`).join('');
       $('#cleanupDialogDescription').textContent=summary;
       const boxes=$$('#cleanupList input'),confirm=$('#cleanupConfirm'),all=$('#cleanupSelectAll');
+      $('#cleanupCancel').disabled=$('#closeCleanupDialog').disabled=deleting;
       const count=()=>{
         const picked=checkedTargets(),need=picked.filter(t=>!t.deletable).length;
         $('#cleanupSummary').textContent=`已选 ${picked.length} / ${targets.length}${need?` · ${need} 个待匹配`:''}`;
@@ -8224,17 +8260,17 @@ async function openCleanupDialog(targets, summary, options={}) {
         all.indeterminate=picked.length>0&&picked.length<available.length;$('#cleanupSelectAllLabel').textContent='全选';
         confirm.disabled=busy||!!available.length&&!picked.length;
         const readyCount=picked.length-need;
-        confirm.textContent=busy?'正在核对文件…':needsFolder()?`授权文件夹并删除（${picked.length}）`:readyCount?`删除所选（${readyCount}）`:'关闭（需手动删除）';
+        confirm.textContent=deleting?'正在删除…':busy?'正在核对文件…':needsFolder()?`授权文件夹并删除（${picked.length}）`:readyCount?`删除所选（${readyCount}）`:'关闭（需手动删除）';
       };
       boxes.forEach((box,i)=>box.onchange=()=>{if(box.checked)selected.add(targets[i]);else selected.delete(targets[i]);count();});
       all.onchange=()=>{available.forEach(t=>{if(all.checked)selected.add(t);else selected.delete(t);});render();};
       confirm.onclick=async()=>{
         if(busy||closed)return;
         if(needsFolder()){
-          if(await grantFolder()&&!closed)submit();
+          if(await grantFolder()&&!closed)await submit();
           return;
         }
-        submit();
+        await submit();
       };count();
     };
     const grantFolder=async()=>{
@@ -8267,14 +8303,24 @@ async function openCleanupDialog(targets, summary, options={}) {
       }catch(error){if(!closed&&error.name!=='AbortError')$('#cleanupNote').textContent='授权失败：'+error.message;return false;}
       finally{busy=false;if(!closed)render();}
     };
-    $('#cleanupCancel').onclick=$('#closeCleanupDialog').onclick=()=>finish({selected:[],bridge:null});dialog.oncancel=e=>{e.preventDefault();finish({selected:[],bridge:null});};render();dialog.showModal();
+    const cancel=()=>{if(!deleting)finish({selected:[],bridge:null});};
+    $('#cleanupCancel').onclick=$('#closeCleanupDialog').onclick=cancel;dialog.oncancel=e=>{e.preventDefault();cancel();};render();dialog.showModal();
   });
 }
 async function removeDirectoryEntry(target) {
-  const parent = target.parent;
-  const current=await (await parent.getFileHandle(target.name)).getFile();
+  const parent=target.parent,name=target.entryName||target.name;
+  const current=await (await parent.getFileHandle(name)).getFile();
   if(!await sameLocalFile(current,target.file))throw new Error('文件内容已改变，已保留');
-  await parent.removeEntry(target.name);
+  await parent.removeEntry(name);
+  try{await parent.getFileHandle(name);}catch(error){if(error.name==='NotFoundError')return;throw error;}
+  throw new Error('删除后该文件名仍存在，未计为已删除');
+}
+function localDeleteError(error) {
+  if(error?.name==='NoModificationAllowedError')return '系统不允许删除，文件可能被占用或为只读';
+  if(error?.name==='NotReadableError')return '无法读取文件核对内容，已保留';
+  if(error?.name==='NotFoundError')return '文件原位置已找不到，无法确认删除';
+  if(error?.name==='NotAllowedError'||error?.name==='SecurityError')return '系统或浏览器拒绝写入，请检查文件夹权限';
+  return error?.message||'删除失败';
 }
 async function performLocalCleanup(selected, bridge) {
   const byHandle = selected.filter(target => target.parent);
@@ -8286,10 +8332,13 @@ async function performLocalCleanup(selected, bridge) {
   for (const target of selected.filter(target => !target.parent && !bridge)) failures.push({name: target.name, reason: '没有删除权限；请选择所在文件夹授权，或手动删除'});
   for (const target of byHandle) {
     try {
-      if(!permissions.get(target.directory||target.parent))throw new Error('文件夹授权已失效，请重新选择所在文件夹后再清理');
+      if(!permissions.get(target.directory||target.parent)){
+        target.deletable=false;
+        throw new Error('文件夹授权已失效，请重新选择所在文件夹后再清理');
+      }
       await removeDirectoryEntry(target); deleted++;
     }
-    catch (error) { failures.push({ name: target.name, reason: error?.message || "删除失败" }); }
+    catch (error) { failures.push({name:target.name,reason:localDeleteError(error)}); }
   }
   if (byNative.length) {
     try {
@@ -8322,14 +8371,12 @@ async function offerLocalCleanup(files, summary) {
   // 即使当前环境一个都删不了，也要把清单摆出来：用户至少知道哪些文件已经上传、
   // 可以自己手动清理，而不是只弹一句提示就消失。
   if (!targets.some(target => target.deletable)) refreshCleanupHint();
-  const { selected, bridge } = await openCleanupDialog(targets,summary,{deleteMatchedOnGrant:true});
+  const { selected, result } = await openCleanupDialog(targets,summary,{deleteMatchedOnGrant:true,performDelete:true});
   if (!selected.length) return;
   const status=$("#unifiedImportStatus");
-  operationMessage(status,`正在核对并清理 ${selected.length} 个本地文件…`);
-  const result = await performLocalCleanup(selected, bridge);
   const retained=targets.length-selected.length;
   operationMessage(status,localCleanupSummary(result,retained),result.failures.length>0);
-  toast(result.failures.length?`已删除 ${result.deleted} 个本地文件，${result.failures.length} 个未能确认删除。`:`已删除 ${result.deleted} 个本地文件${retained?`，保留 ${retained} 个`:''}。`);
+  toast(result.failures.length?`已删除 ${result.deleted} 个本地文件。${result.failures[0].name}：${result.failures[0].reason}。`:`已删除 ${result.deleted} 个本地文件${retained?`，保留 ${retained} 个`:''}。`);
 }
 async function expandImportArchives(files) {
   const result = [], errors = [];
