@@ -8317,6 +8317,19 @@ async function openCleanupDialog(targets, summary, options={}) {
 function needsPickedHandle(name,handle) {
   return handle?.name===name&&/^\s|\s$/u.test(name);
 }
+function permissionDenied(error){
+  return error?.name==='NotAllowedError'||error?.name==='SecurityError';
+}
+async function verifyRemoved(lookup){
+  // Only called after remove()/removeEntry() has resolved successfully. The
+  // browser may revoke access to the removed handle before this extra read.
+  try{await lookup();}
+  catch(error){
+    if(error.name==='NotFoundError'||permissionDenied(error))return;
+    throw new Error('删除操作已完成，但无法复查原位置：'+(error.message||error.name));
+  }
+  throw new Error('删除后该文件名仍存在，未计为已删除');
+}
 async function removeDirectoryEntry(target) {
   const parent=target.parent,name=target.entryName||target.name;
   // Never trim a name: both versions can coexist, even with identical bytes.
@@ -8329,20 +8342,18 @@ async function removeDirectoryEntry(target) {
     if(typeof handle.remove!=='function')throw new Error('浏览器不支持直接删除首尾带空格的原文件，已保留');
     if(!await sameLocalFile(await handle.getFile(),target.file))throw new Error('文件内容已改变，已保留');
     await handle.remove();
-    try{await handle.getFile();}catch(error){if(error.name==='NotFoundError')return;throw error;}
-    throw new Error('删除后仍能读取原文件，未计为已删除');
+    return verifyRemoved(()=>handle.getFile());
   }
   const current=await (await parent.getFileHandle(name)).getFile();
   if(!await sameLocalFile(current,target.file))throw new Error('文件内容已改变，已保留');
   await parent.removeEntry(name);
-  try{await parent.getFileHandle(name);}catch(error){if(error.name==='NotFoundError')return;throw error;}
-  throw new Error('删除后该文件名仍存在，未计为已删除');
+  return verifyRemoved(()=>parent.getFileHandle(name));
 }
 function localDeleteError(error) {
   if(error?.name==='NoModificationAllowedError')return '系统不允许删除，文件可能被占用或为只读';
   if(error?.name==='NotReadableError')return '无法读取文件核对内容，已保留';
   if(error?.name==='NotFoundError')return '文件原位置已找不到，无法确认删除';
-  if(error?.name==='NotAllowedError'||error?.name==='SecurityError')return '系统或浏览器拒绝写入，请检查文件夹权限';
+  if(permissionDenied(error))return '系统或浏览器拒绝写入，请检查文件夹权限';
   return error?.message||'删除失败';
 }
 async function performLocalCleanup(selected, bridge) {

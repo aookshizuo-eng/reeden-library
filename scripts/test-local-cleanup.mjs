@@ -77,9 +77,12 @@ async function checkCalls(p,folders,handleRemovals=0){const calls=await p.evalua
 try{
   // OPFS accepts leading spaces. Chromium's local directory APIs reject them
   // even though the file picker returns a usable original file handle.
-  for(const scenario of ['review','saved','changed','upload']){
+  for(const scenario of ['revoked','denied','noop','review','saved','changed','upload']){
     const review=await page(),files=[];
-    for(const name of [' 木のHojas de ginkgo',' 木のPopcorn Paws',' 木の淡淡的','木の等风',' 木の兜兜萌萌嘟','木の独白']){
+    const names=[' 木のHojas de ginkgo',' 木のPopcorn Paws',' 木の淡淡的','木の等风',' 木の兜兜萌萌嘟','木の独白'];
+    const checkPermission=['revoked','denied','noop'].includes(scenario);
+    if(checkPermission)names.push(' 木の测试七',' 木の测试八');
+    for(const name of names){
       const bytes=await codec.writeZipEntries([{name:'theme.json',bytes:Buffer.from(JSON.stringify({name,author:'测试'}))}],{store:true});
       files.push({path:name+'.red',text:[...bytes]});
     }
@@ -87,9 +90,22 @@ try{
     await seed(review,[...files,{path:copy,text:files[0].text}],files.map(f=>f.path));
     await review.evaluate(async scenario=>{
       const root=window.cleanupRoot,handles=[];
-      for(const name of window.cleanupPaths.slice(0,6))handles.push(await root.getFileHandle(name));
+      for(const name of window.cleanupPaths.slice(0,-1))handles.push(await root.getFileHandle(name));
       window.showOpenFilePicker=async()=>handles;
       window.testLeadingSpaces=true;
+      const originalRemove=FileSystemFileHandle.prototype.remove;
+      const originalRead=FileSystemFileHandle.prototype.getFile;
+      const revoked=new WeakSet();
+      FileSystemFileHandle.prototype.remove=async function(){
+        if(scenario==='denied')throw new DOMException('Write denied','NotAllowedError');
+        if(scenario==='noop')return;
+        await originalRemove.call(this);
+        if(scenario==='revoked')revoked.add(this);
+      };
+      FileSystemFileHandle.prototype.getFile=async function(){
+        if(revoked.has(this))throw new DOMException('Read permission expired after removal','NotAllowedError');
+        return originalRead.call(this);
+      };
       for(const method of ['getFileHandle','removeEntry']){
         const original=FileSystemDirectoryHandle.prototype[method];
         FileSystemDirectoryHandle.prototype[method]=async function(name,...args){
@@ -105,7 +121,7 @@ try{
       });
     },scenario);
     await review.locator('#chooseUnifiedFiles').click();
-    await review.waitForFunction(()=>document.querySelectorAll('#reviewList .review-card').length===6&&document.querySelector('#pauseTransfer').hidden);
+    await review.waitForFunction(count=>document.querySelectorAll('#reviewList .review-card').length===count&&document.querySelector('#pauseTransfer').hidden,files.length);
     if(scenario==='upload'){
       await review.locator('#commitSelectedThemes').click();
       await review.waitForSelector('#cleanupDialog[open]');
@@ -118,6 +134,18 @@ try{
     });
     await review.locator('#cleanupConfirm').click();
     await review.waitForSelector('#cleanupDialog[open]',{state:'detached',timeout:5000});
+    if(checkPermission){
+      const status=await review.locator('#unifiedImportStatus').innerText();
+      const retained=scenario==='revoked'?[]:files.map(f=>f.path).filter(name=>name.startsWith(' '));
+      assert.deepEqual(await remaining(review),[...retained,copy].sort());
+      if(scenario==='revoked'){
+        assert.equal(status,'本地已删除 8 个。');
+        await checkCalls(review,1,6);
+      }else assert.match(status,scenario==='denied'?/本地已删除 2 个.*拒绝写入/:/本地已删除 2 个.*删除后该文件名仍存在/);
+      console.log('PASS: eight files, six special names, verified actual remaining entries:',scenario);
+      await review.context().close();
+      continue;
+    }
     assert.deepEqual(await remaining(review),scenario==='changed'?[files[0].path,copy].sort():[copy]);
     await checkCalls(review,scenario==='saved'?0:1,scenario==='changed'?3:4);
     assert.match(await review.locator('#unifiedImportStatus').innerText(),scenario==='changed'?/已删除 5 个.*文件内容已改变/:/已删除 6 个/);
