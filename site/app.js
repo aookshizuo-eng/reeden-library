@@ -5535,14 +5535,10 @@ async function removeImportItems(ids=[...selections.review]) {
   }catch(error){operationMessage($('#reviewBatchStatus'),error.message,true);return;}finally{setOperation('');}
   if(choice.local){
     const {targets}=cleanupTargets(files.filter(file=>!file.archivePath));if(!targets.length){toast('没有可单独清理的本地原件；ZIP 原包保留');return;}
-    const {selected:chosen,bridge}=await openCleanupDialog(targets,'核对后选择要删除的本地原文件。',{note:'这些待导入文件没有上传；疑似重复也可能是不同版本。删除本地原件后可能无法恢复，请核对后勾选。'});
-    if(!chosen.length)operationMessage($('#reviewBatchStatus'),'已移出列表，本地原文件保留。');
-    if(chosen.length){
-      const status=$('#reviewBatchStatus');
-      operationMessage(status,`已移除待导入项，正在核对并清理 ${chosen.length} 个本地文件…`);
-      const result=await performLocalCleanup(chosen,bridge);
-      operationMessage(status,`已移除待导入项；${localCleanupSummary(result,targets.length-chosen.length)}`,!!result.failures.length);
-    }
+    const outcome=await openCleanupDialog(targets,'核对后选择要删除的本地原文件。',{note:'这些待导入文件没有上传。只删除已勾选且核对通过的原件，其余保留。删除后可能无法恢复。'});
+    // Removing the last review item hides the entire review toolbar.
+    if(outcome.selected.length)reportLocalCleanup(targets,outcome);
+    else operationMessage($('#unifiedImportStatus'),'已移出列表，本地原文件保留。');
   }
 }
 function renderReview() {
@@ -8175,7 +8171,15 @@ async function matchCleanupTargets(folder,candidates) {
     // subfolders. The current bytes are still checked immediately before removeEntry.
     let path;
     try{path=await folder.resolve(target.handle);}catch{fallback.push(target);continue;}
-    if(!path?.length)continue;
+    if(!path?.length){
+      // A directory alias can defeat relative path resolution. Only accept a
+      // direct child if the browser identifies it as the very same file.
+      try{
+        const child=await folder.getFileHandle(target.name);
+        if(await target.handle.isSameEntry(child))attach(target,folder,child);
+      }catch{/* No accessible original here. */}
+      continue;
+    }
     try{
       let parent=folder;
       for(const segment of path.slice(0,-1))parent=await parent.getDirectoryHandle(segment);
@@ -8233,16 +8237,16 @@ async function openCleanupDialog(targets, summary, options={}) {
     $('#cleanupNote').textContent=options.note||'授权后只删除通过核对的本机原件。未匹配的文件和云端副本都会保留。';
     const checkedTargets=()=>targets.filter(t=>selected.has(t));
     const ready=()=>checkedTargets().filter(t=>t.deletable);
-    const needsFolder=()=>checkedTargets().some(t=>!t.deletable)&&(!options.deleteMatchedOnGrant||!ready().length);
+    const needsFolder=()=>canChoose&&checkedTargets().some(t=>!t.deletable);
     const submit=async()=>{
       const files=ready();
-      if(!files.length||!options.performDelete){finish({selected:files,bridge});return;}
+      if(!files.length){finish({selected:[]});return;}
       busy=true;deleting=true;
       $('#cleanupNote').textContent=`正在核对并删除 ${files.length} 个本地文件…`;
       render();
       try{
         const result=await performLocalCleanup(files,bridge);
-        if(result.deleted||!result.failures.length){finish({selected:files,result});return;}
+        if(result.deleted||!result.failures.length){finish({selected:files,result,unmatched:checkedTargets().filter(t=>!files.includes(t))});return;}
         $('#cleanupNote').textContent=localCleanupSummary(result,targets.length-files.length);
       }catch(error){$('#cleanupNote').textContent=`未能确认删除结果：${error.message||'删除失败'}`;}
       finally{busy=false;deleting=false;if(!closed)render();}
@@ -8287,18 +8291,18 @@ async function openCleanupDialog(targets, summary, options={}) {
         catch(error){if(error?.name!=='AbortError'&&!closed)$('#cleanupNote').textContent=`授权失败：未获得文件夹权限（${error.message}）。文件保留，可稍后重试。`;busy=false;if(!closed)render();return false;}
       }
       busy=true;render();
-      let matched=0;
       try{
         // 新授权目录优先：一次匹配它下面所有待删文件。
         if(folder){
           if(!await directoryWriteGranted(folder))throw new Error('未获得文件夹的写入权限，请重新选择并允许修改。');
           await rememberCleanupDirectory(folder);
-          matched+=await matchCleanupTargets(folder,pendingTargets());
+          await matchCleanupTargets(folder,pendingTargets());
         }
         const remaining=pendingTargets().length;
-        if(!closed&&(!remaining||options.deleteMatchedOnGrant&&ready().length))return true;
-        const canDeleteSome=ready().length>0;
-        if(!closed)$('#cleanupNote').textContent=`尚未删除任何文件。本次匹配 ${matched} 个，仍有 ${remaining} 个未匹配。请选择剩余文件所在的文件夹${canDeleteSome?'，或取消勾选未匹配的文件':''}。`;
+        // A grant may add zero new matches while earlier grants already cover
+        // some of the selected files. Cancelled or denied grants return above.
+        if(!closed&&ready().length)return true;
+        if(!closed)$('#cleanupNote').textContent=`尚未删除任何文件。仍有 ${remaining} 个未匹配。请选中原文件所在的文件夹，同名副本不会代替原件。`;
         return false;
       }catch(error){if(!closed&&error.name!=='AbortError')$('#cleanupNote').textContent='授权失败：'+error.message;return false;}
       finally{busy=false;if(!closed)render();}
@@ -8371,11 +8375,13 @@ async function offerLocalCleanup(files, summary) {
   // 即使当前环境一个都删不了，也要把清单摆出来：用户至少知道哪些文件已经上传、
   // 可以自己手动清理，而不是只弹一句提示就消失。
   if (!targets.some(target => target.deletable)) refreshCleanupHint();
-  const { selected, result } = await openCleanupDialog(targets,summary,{deleteMatchedOnGrant:true,performDelete:true});
-  if (!selected.length) return;
-  const status=$("#unifiedImportStatus");
+  const outcome=await openCleanupDialog(targets,summary);
+  if(outcome.selected.length)reportLocalCleanup(targets,outcome);
+}
+function reportLocalCleanup(targets,{selected,result,unmatched}) {
   const retained=targets.length-selected.length;
-  operationMessage(status,localCleanupSummary(result,retained),result.failures.length>0);
+  const detail=unmatched.length?` 未匹配原件：${unmatched.map(t=>t.name).join('、')}。`:'';
+  operationMessage($('#unifiedImportStatus'),localCleanupSummary(result,retained)+detail,result.failures.length>0||!!unmatched.length);
   toast(result.failures.length?`已删除 ${result.deleted} 个本地文件。${result.failures[0].name}：${result.failures[0].reason}。`:`已删除 ${result.deleted} 个本地文件${retained?`，保留 ${retained} 个`:''}。`);
 }
 async function expandImportArchives(files) {
