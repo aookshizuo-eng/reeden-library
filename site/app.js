@@ -8183,7 +8183,10 @@ async function matchCleanupTargets(folder,candidates) {
     try{
       let parent=folder;
       for(const segment of path.slice(0,-1))parent=await parent.getDirectoryHandle(segment);
-      const handle=await parent.getFileHandle(path[path.length-1]);
+      // Local Chromium directories can resolve a picked file but reject the
+      // very same basename in getFileHandle (e.g. a leading space).
+      const name=path[path.length-1];
+      const handle=needsPickedHandle(name,target.handle)?target.handle:await parent.getFileHandle(name);
       attach(target,parent,handle);
     }catch{/* An entry may have moved after the upload. Do not use a different file. */}
   }
@@ -8311,8 +8314,24 @@ async function openCleanupDialog(targets, summary, options={}) {
     $('#cleanupCancel').onclick=$('#closeCleanupDialog').onclick=cancel;dialog.oncancel=e=>{e.preventDefault();cancel();};render();dialog.showModal();
   });
 }
+function needsPickedHandle(name,handle) {
+  return handle?.name===name&&/^\s|\s$/u.test(name);
+}
 async function removeDirectoryEntry(target) {
   const parent=target.parent,name=target.entryName||target.name;
+  // Never trim a name: both versions can coexist, even with identical bytes.
+  // Use the exact picker handle only inside the authorized parent. Normal
+  // names still use the directory grant without per-file permission requests.
+  if(needsPickedHandle(name,target.handle)&&typeof parent.resolve==='function'){
+    const handle=target.handle;
+    const relative=await parent.resolve(handle);
+    if(relative?.length!==1||relative[0]!==name)throw new Error('原文件已不在授权目录，已保留');
+    if(typeof handle.remove!=='function')throw new Error('浏览器不支持直接删除首尾带空格的原文件，已保留');
+    if(!await sameLocalFile(await handle.getFile(),target.file))throw new Error('文件内容已改变，已保留');
+    await handle.remove();
+    try{await handle.getFile();}catch(error){if(error.name==='NotFoundError')return;throw error;}
+    throw new Error('删除后仍能读取原文件，未计为已删除');
+  }
   const current=await (await parent.getFileHandle(name)).getFile();
   if(!await sameLocalFile(current,target.file))throw new Error('文件内容已改变，已保留');
   await parent.removeEntry(name);

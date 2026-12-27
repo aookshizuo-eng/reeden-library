@@ -38,7 +38,12 @@ async function page(){
     const query=FileSystemDirectoryHandle.prototype.queryPermission;
     FileSystemDirectoryHandle.prototype.queryPermission=function(...args){return window.cleanupRevoked?Promise.resolve('prompt'):query.apply(this,args);};
     FileSystemFileHandle.prototype.requestPermission=async()=>{window.cleanupCalls.fileRequests++;throw new DOMException('User activation is required to request permissions.','SecurityError');};
-    FileSystemFileHandle.prototype.remove=async()=>{window.cleanupCalls.fileRemoves++;throw new Error('Per-file deletion must not be used');};
+    const removeFile=FileSystemFileHandle.prototype.remove;
+    FileSystemFileHandle.prototype.remove=async function(){
+      window.cleanupCalls.fileRemoves++;
+      if(!window.testLeadingSpaces||!this.name.startsWith(' '))throw new Error('Unexpected file-handle deletion');
+      return removeFile.call(this);
+    };
   });
   const p=await context.newPage();p.on('pageerror',e=>errors.push(e.message));
   await p.goto(origin+'/reeden-library/#import');await p.waitForFunction(()=>document.querySelector('#apiBaseStatus').textContent.includes('已连接共享库'));
@@ -68,8 +73,57 @@ async function removeSelected(p){
   await p.locator('#selectAllReview').check();await p.locator('#removeSelectedImports').click();await p.locator('#removeImportWithLocal').click();await p.waitForSelector('#cleanupDialog[open]');
 }
 async function remaining(p){return p.evaluate(async()=>{const found=[];async function walk(dir,prefix=''){for await(const entry of dir.values()){if(entry.kind==='directory')await walk(entry,prefix+entry.name+'/');else found.push(prefix+entry.name);}}await walk(window.cleanupRoot);return found.sort();});}
-async function checkCalls(p,folders){const calls=await p.evaluate(()=>window.cleanupCalls);assert.equal(calls.folders,folders);assert.equal(calls.fileRequests,0);assert.equal(calls.fileRemoves,0);assert.ok(calls.activation.every(Boolean),'directory picker must start in the user click');}
+async function checkCalls(p,folders,handleRemovals=0){const calls=await p.evaluate(()=>window.cleanupCalls);assert.equal(calls.folders,folders);assert.equal(calls.fileRequests,0);assert.equal(calls.fileRemoves,handleRemovals);assert.ok(calls.activation.every(Boolean),'directory picker must start in the user click');}
 try{
+  // OPFS accepts leading spaces. Chromium's local directory APIs reject them
+  // even though the file picker returns a usable original file handle.
+  for(const scenario of ['review','saved','changed','upload']){
+    const review=await page(),files=[];
+    for(const name of [' 木のHojas de ginkgo',' 木のPopcorn Paws',' 木の淡淡的','木の等风',' 木の兜兜萌萌嘟','木の独白']){
+      const bytes=await codec.writeZipEntries([{name:'theme.json',bytes:Buffer.from(JSON.stringify({name,author:'测试'}))}],{store:true});
+      files.push({path:name+'.red',text:[...bytes]});
+    }
+    const copy=files[0].path.trimStart();
+    await seed(review,[...files,{path:copy,text:files[0].text}],files.map(f=>f.path));
+    await review.evaluate(async scenario=>{
+      const root=window.cleanupRoot,handles=[];
+      for(const name of window.cleanupPaths.slice(0,6))handles.push(await root.getFileHandle(name));
+      window.showOpenFilePicker=async()=>handles;
+      window.testLeadingSpaces=true;
+      for(const method of ['getFileHandle','removeEntry']){
+        const original=FileSystemDirectoryHandle.prototype[method];
+        FileSystemDirectoryHandle.prototype[method]=async function(name,...args){
+          if(name.startsWith(' '))throw new TypeError('Name is not allowed.');
+          return original.call(this,name,...args);
+        };
+      }
+      if(scenario==='saved')await new Promise((resolve,reject)=>{
+        const r=indexedDB.open('reeden-transfers-v1');r.onsuccess=()=>{
+          const t=r.result.transaction('dirs','readwrite');t.objectStore('dirs').put([root],'cleanup-directories');
+          t.oncomplete=resolve;t.onerror=()=>reject(t.error);
+        };r.onerror=()=>reject(r.error);
+      });
+    },scenario);
+    await review.locator('#chooseUnifiedFiles').click();
+    await review.waitForFunction(()=>document.querySelectorAll('#reviewList .review-card').length===6&&document.querySelector('#pauseTransfer').hidden);
+    if(scenario==='upload'){
+      await review.locator('#commitSelectedThemes').click();
+      await review.waitForSelector('#cleanupDialog[open]');
+      assert.match(await review.locator('#cleanupDialogDescription').innerText(),/6 个文件已上传成功/);
+    }else await removeSelected(review);
+    if(scenario==='saved')assert.equal(await review.locator('#cleanupConfirm').innerText(),'删除所选（6）');
+    if(scenario==='changed')await review.evaluate(async()=>{
+      const [handle]=await window.showOpenFilePicker(),bytes=new Uint8Array(await (await handle.getFile()).arrayBuffer());
+      bytes[0]^=1;const writer=await handle.createWritable();await writer.write(bytes);await writer.close();
+    });
+    await review.locator('#cleanupConfirm').click();
+    await review.waitForSelector('#cleanupDialog[open]',{state:'detached',timeout:5000});
+    assert.deepEqual(await remaining(review),scenario==='changed'?[files[0].path,copy].sort():[copy]);
+    await checkCalls(review,scenario==='saved'?0:1,scenario==='changed'?3:4);
+    assert.match(await review.locator('#unifiedImportStatus').innerText(),scenario==='changed'?/已删除 5 个.*文件内容已改变/:/已删除 6 个/);
+    console.log('PASS: four leading spaces in one folder, identical unselected copy protected:',scenario);
+    await review.context().close();
+  }
   // "移除并清理本地" used to block the entire batch if a new grant added
   // zero matches, even though two originals already had a writable parent.
   for(const scenario of ['same','other','alias','cancel']){
